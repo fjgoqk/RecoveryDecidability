@@ -37,10 +37,11 @@ class EffectType(str, Enum):
 
 @dataclass(frozen=True)
 class SchemaSpec:
-    """Normalized tool input/output schema (Draft Def. 1).
+    """Normalized tool input/output schema (Draft v1.1 Def. 1).
 
     Models tau = (sig, F_tau, F_tau^req, ty_tau, dom_tau) under open-record
-    structural subtyping with scaled signed integer intervals for numeric fields.
+    structural subtyping (width + depth, Pierce 2002) with scaled signed
+    integer intervals for numeric fields.
     """
 
     sig: str
@@ -65,17 +66,26 @@ class SchemaSpec:
                     raise ValueError(f"Invalid numeric domain [{lo}, {hi}] for field '{f_name}'")
 
     def is_subtype_of(self, other: SchemaSpec) -> bool:
-        """Open-record structural subtyping: self <=_sub other (Draft Def. 1)."""
-        # 1. Required field coverage: F_other^req <= F_self^req
+        """Open-record structural subtyping: self <=_sub other (Draft v1.1 Def. 1).
+
+        Holds iff:
+        1. Declared field coverage (width subtyping): F_other <= F_self
+        2. Required field coverage: F_other^req <= F_self^req
+        3. Depth base-type equality: forall f in F_other, ty_self(f) == ty_other(f)
+        4. Depth numeric interval inclusion: forall f in F_other with num type,
+           [l_self(f), u_self(f)] <= [l_other(f), u_other(f)]
+        """
+        # 1. Declared field coverage (width subtyping): F_other <= F_self
+        if not other.fields.issubset(self.fields):
+            return False
+        # 2. Required field coverage: F_other^req <= F_self^req
         if not other.required_fields.issubset(self.required_fields):
             return False
-        shared = self.fields.intersection(other.fields)
-        for f_name in shared:
-            # 2. Shared field base type equality
+        # 3 & 4. Depth base-type equality & numeric interval inclusion over F_other
+        for f_name in other.fields:
             if self.field_types[f_name] != other.field_types[f_name]:
                 return False
-            # 3. Numeric interval inclusion: [l1, u1] <= [l2, u2]
-            if self.field_types[f_name] == "num":
+            if other.field_types[f_name] == "num":
                 l1, u1 = self.num_domains[f_name]
                 l2, u2 = other.num_domains[f_name]
                 if not (l2 <= l1 and u1 <= u2):

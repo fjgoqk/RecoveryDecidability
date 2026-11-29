@@ -1,8 +1,9 @@
 """Z3/SMT encodings (SMT-BV QF_BV, SMT-INT QF_LIA, SMT-QUANT AUFLIA) and Deletion-based MUS.
 
-Implements Draft §3 (three semantically equivalent variants, bit-width derivation W_B,
-Mode A exact clearance & Mode B Denning lattice interval, open-record structural subtyping
-with signed integer intervals) and Draft §4.3 (two-level WFR-k counterexample & MUS).
+Implements Draft v1.1 §1.2 & §3 (three semantically equivalent variants, bit-width
+derivation W_B, Mode A exact clearance & Mode B Denning lattice interval, open-record
+structural subtyping with declared-field coverage F_sup <= F_sub and signed integer
+intervals) and Draft §4.3 (two-level WFR-k counterexample & MUS).
 Each solve runs in a fresh isolated z3.Context() for deterministic AC5 reproducibility
 and leak-free memory usage during large benchmark sweeps.
 """
@@ -96,15 +97,32 @@ class SolveResult:
         }
 
 
+def _effective_field_universe(instance: RecoveryInstance) -> tuple[str, ...]:
+    """Return instance.field_universe extended deterministically with any schema-declared fields."""
+    base = list(instance.field_universe)
+    seen = set(base)
+    extras: set[str] = set()
+    for t in itertools.chain(instance.primary_map.values(), instance.catalog):
+        for fn in t.in_schema.fields:
+            if fn not in seen:
+                extras.add(fn)
+        for fn in t.out_schema.fields:
+            if fn not in seen:
+                extras.add(fn)
+    if not extras:
+        return instance.field_universe
+    return tuple(base) + tuple(sorted(extras))
+
+
 def compute_bitwidths(instance: RecoveryInstance) -> BitWidthSpec:
-    """Derive exact overflow-free bit-widths strictly following Draft §3.3.
+    """Derive exact overflow-free bit-widths strictly following Draft v1.1 §3.3.
 
     Uses integer bit_length() instead of floating-point log2 to avoid precision loss
     on large 64-bit+ costs or numeric interval endpoints.
     """
     w_perm = max(1, len(instance.perm_universe))
     w_label = max(1, len(instance.label_universe))
-    w_field = max(1, len(instance.field_universe))
+    w_field = max(1, len(_effective_field_universe(instance)))
 
     all_tools: list[ToolContract] = list(instance.primary_map.values()) + list(instance.catalog)
     sigs = {t.in_schema.sig for t in all_tools} | {t.out_schema.sig for t in all_tools}
@@ -124,7 +142,7 @@ def compute_bitwidths(instance: RecoveryInstance) -> BitWidthSpec:
     max_raw_cost = 1
     max_budget_val = max(instance.budget.step_budget.values(), default=1)
     for r in range(d):
-        c_max_r = max((c.cost[r] for c in instance.catalog), default=1)
+        c_max_r = max((c.cost[r] for c in instance.catalog), default=0)
         b_r = instance.budget.global_budget[r]
         max_raw_cost = max(max_raw_cost, c_max_r)
         m_r = max(b_r, num_steps * c_max_r)
@@ -267,13 +285,20 @@ def _build_encoded_pbr(
 
     perm_idx = {p: i for i, p in enumerate(instance.perm_universe)}
     lbl_idx = {lb: i for i, lb in enumerate(instance.label_universe)}
-    fld_idx = {f: i for i, f in enumerate(instance.field_universe)}
+    effective_fields = _effective_field_universe(instance)
+    fld_idx = {f: i for i, f in enumerate(effective_fields)}
 
     all_tools = list(instance.primary_map.values()) + list(catalog)
     all_names = sorted({t.name for t in all_tools})
     all_sigs = sorted({t.in_schema.sig for t in all_tools} | {t.out_schema.sig for t in all_tools})
     name_id = {nm: i + 1 for i, nm in enumerate(all_names)}
     sig_id = {sg: i + 1 for i, sg in enumerate(all_sigs)}
+    type_id = dict(_TYPE_TO_INT)
+    for t in all_tools:
+        for sch in (t.in_schema, t.out_schema):
+            for ty_name in sorted(sch.field_types.values()):
+                if ty_name not in type_id:
+                    type_id[ty_name] = len(type_id) + 1
 
     conflict_pairs: list[tuple[int, int]] = []
     for a, b in sorted(instance.policy.normalized_conflict_pairs()):
@@ -342,6 +367,14 @@ def _build_encoded_pbr(
         cat_name_bv = [z3.BitVecVal(name_id[c.name], bw.w_id, ctx=ctx) for c in catalog]
         cat_insig_bv = [z3.BitVecVal(sig_id[c.in_schema.sig], bw.w_id, ctx=ctx) for c in catalog]
         cat_outsig_bv = [z3.BitVecVal(sig_id[c.out_schema.sig], bw.w_id, ctx=ctx) for c in catalog]
+        cat_infld_bv = [
+            z3.BitVecVal(_bitmask(c.in_schema.fields, fld_idx), bw.w_field, ctx=ctx)
+            for c in catalog
+        ]
+        cat_outfld_bv = [
+            z3.BitVecVal(_bitmask(c.out_schema.fields, fld_idx), bw.w_field, ctx=ctx)
+            for c in catalog
+        ]
         cat_inreq_bv = [
             z3.BitVecVal(_bitmask(c.in_schema.required_fields, fld_idx), bw.w_field, ctx=ctx)
             for c in catalog
@@ -366,15 +399,25 @@ def _build_encoded_pbr(
 
         def bv_schema_sub_cond(
             sub_s: SchemaSpec,
+            sub_fld_bv: z3.BitVecRef,
             sub_req_bv: z3.BitVecRef,
             sup_s: SchemaSpec,
+            sup_fld_bv: z3.BitVecRef,
             sup_req_bv: z3.BitVecRef,
         ) -> z3.BoolRef:
-            clauses: list[z3.BoolRef] = [(sup_req_bv & ~sub_req_bv) == zero_fld]
-            shared = sorted(sub_s.fields.intersection(sup_s.fields))
-            for fn in shared:
-                ty1 = _TYPE_TO_INT.get(sub_s.field_types[fn], 0)
-                ty2 = _TYPE_TO_INT.get(sup_s.field_types[fn], 0)
+            # Draft v1.1 Def. 1 & §3.2: sub <=_sub sup
+            # 1. Declared field coverage (width subtyping): F_sup <= F_sub
+            # 2. Required field coverage: F_sup^req <= F_sub^req
+            clauses: list[z3.BoolRef] = [
+                (sup_fld_bv & ~sub_fld_bv) == zero_fld,
+                (sup_req_bv & ~sub_req_bv) == zero_fld,
+            ]
+            # 3 & 4. Depth base-type equality & signed interval inclusion over f in F_sup
+            for fn in sorted(sup_s.fields):
+                if fn not in sub_s.fields:
+                    continue
+                ty1 = type_id[sub_s.field_types[fn]]
+                ty2 = type_id[sup_s.field_types[fn]]
                 clauses.append(z3.BitVecVal(ty1, 8, ctx=ctx) == z3.BitVecVal(ty2, 8, ctx=ctx))
                 if sub_s.field_types[fn] == "num" and sup_s.field_types[fn] == "num":
                     l1, u1 = sub_s.num_domains[fn]
@@ -389,6 +432,8 @@ def _build_encoded_pbr(
             t_name_bv = z3.BitVecVal(name_id[t_v.name], bw.w_id, ctx=ctx)
             t_insig_bv = z3.BitVecVal(sig_id[t_v.in_schema.sig], bw.w_id, ctx=ctx)
             t_outsig_bv = z3.BitVecVal(sig_id[t_v.out_schema.sig], bw.w_id, ctx=ctx)
+            t_infld_bv = z3.BitVecVal(_bitmask(t_v.in_schema.fields, fld_idx), bw.w_field, ctx=ctx)
+            t_outfld_bv = z3.BitVecVal(_bitmask(t_v.out_schema.fields, fld_idx), bw.w_field, ctx=ctx)
             t_inreq_bv = z3.BitVecVal(_bitmask(t_v.in_schema.required_fields, fld_idx), bw.w_field, ctx=ctx)
             t_outreq_bv = z3.BitVecVal(_bitmask(t_v.out_schema.required_fields, fld_idx), bw.w_field, ctx=ctx)
             t_perm_bv = z3.BitVecVal(_bitmask(t_v.permissions, perm_idx), bw.w_perm, ctx=ctx)
@@ -414,10 +459,30 @@ def _build_encoded_pbr(
                     sout_list.append(z3.Implies(xvj, cat_outsig_bv[j] == t_outsig_bv))
                 else:
                     sin_list.append(
-                        z3.Implies(xvj, bv_schema_sub_cond(t_v.in_schema, t_inreq_bv, c.in_schema, cat_inreq_bv[j]))
+                        z3.Implies(
+                            xvj,
+                            bv_schema_sub_cond(
+                                t_v.in_schema,
+                                t_infld_bv,
+                                t_inreq_bv,
+                                c.in_schema,
+                                cat_infld_bv[j],
+                                cat_inreq_bv[j],
+                            ),
+                        )
                     )
                     sout_list.append(
-                        z3.Implies(xvj, bv_schema_sub_cond(c.out_schema, cat_outreq_bv[j], t_v.out_schema, t_outreq_bv))
+                        z3.Implies(
+                            xvj,
+                            bv_schema_sub_cond(
+                                c.out_schema,
+                                cat_outfld_bv[j],
+                                cat_outreq_bv[j],
+                                t_v.out_schema,
+                                t_outfld_bv,
+                                t_outreq_bv,
+                            ),
+                        )
                     )
                 perm_list.append(z3.Implies(xvj, (cat_perm_bv[j] & ~t_perm_bv) == zero_perm))
                 if cm == "A":
@@ -497,22 +562,30 @@ def _build_encoded_pbr(
             solver.add(z3.Sum(row) == 1)
 
         def int_schema_sub_cond(sub_s: SchemaSpec, sup_s: SchemaSpec) -> z3.BoolRef:
+            # Draft v1.1 Def. 1 & §3.2: sub <=_sub sup
             clauses: list[z3.BoolRef] = []
-            for fn in instance.field_universe:
+            for fn in effective_fields:
+                # 1. Declared field coverage: F_sup <= F_sub
+                has_sub = 1 if fn in sub_s.fields else 0
+                has_sup = 1 if fn in sup_s.fields else 0
+                clauses.append(z3.IntVal(has_sup, ctx=ctx) <= z3.IntVal(has_sub, ctx=ctx))
+                # 2. Required field coverage: F_sup^req <= F_sub^req
                 req_sub = 1 if fn in sub_s.required_fields else 0
                 req_sup = 1 if fn in sup_s.required_fields else 0
                 clauses.append(z3.IntVal(req_sup, ctx=ctx) <= z3.IntVal(req_sub, ctx=ctx))
-            shared = sorted(sub_s.fields.intersection(sup_s.fields))
-            for fn in shared:
-                ty1 = _TYPE_TO_INT.get(sub_s.field_types[fn], 0)
-                ty2 = _TYPE_TO_INT.get(sup_s.field_types[fn], 0)
+            # 3 & 4. Depth base-type equality & linear interval inclusion over f in F_sup
+            for fn in sorted(sup_s.fields):
+                if fn not in sub_s.fields:
+                    continue
+                ty1 = type_id[sub_s.field_types[fn]]
+                ty2 = type_id[sup_s.field_types[fn]]
                 clauses.append(z3.IntVal(ty1, ctx=ctx) == z3.IntVal(ty2, ctx=ctx))
                 if sub_s.field_types[fn] == "num" and sup_s.field_types[fn] == "num":
                     l1, u1 = sub_s.num_domains[fn]
                     l2, u2 = sup_s.num_domains[fn]
                     clauses.append(z3.IntVal(l2, ctx=ctx) <= z3.IntVal(l1, ctx=ctx))
                     clauses.append(z3.IntVal(u1, ctx=ctx) <= z3.IntVal(u2, ctx=ctx))
-            return z3.And(clauses)
+            return z3.And(clauses) if clauses else z3.BoolVal(True, ctx=ctx)
 
         for v in f_steps:
             t_v = instance.primary_map[v]
@@ -655,7 +728,7 @@ def _build_encoded_pbr(
 
     n_perms = len(instance.perm_universe)
     n_labels = len(instance.label_universe)
-    n_fields = len(instance.field_universe)
+    n_fields = len(effective_fields)
 
     for c_idx, tool in enumerate(indexed_tools):
         ci = z3.IntVal(c_idx, ctx=ctx)
@@ -671,13 +744,13 @@ def _build_encoded_pbr(
         for l_i, l_name in enumerate(instance.label_universe):
             solver.add(has_clr(ci, z3.IntVal(l_i, ctx=ctx)) == z3.BoolVal(l_name in tool.clearance, ctx=ctx))
         if sm == "sub":
-            for f_i, f_name in enumerate(instance.field_universe):
+            for f_i, f_name in enumerate(effective_fields):
                 fi = z3.IntVal(f_i, ctx=ctx)
                 in_has = f_name in tool.in_schema.fields
                 solver.add(has_in_f(ci, fi) == z3.BoolVal(in_has, ctx=ctx))
                 solver.add(req_in_f(ci, fi) == z3.BoolVal(f_name in tool.in_schema.required_fields, ctx=ctx))
                 if in_has:
-                    ty = _TYPE_TO_INT.get(tool.in_schema.field_types[f_name], 0)
+                    ty = type_id[tool.in_schema.field_types[f_name]]
                     solver.add(ty_in_f(ci, fi) == z3.IntVal(ty, ctx=ctx))
                     if tool.in_schema.field_types[f_name] == "num":
                         lo, hi = tool.in_schema.num_domains[f_name]
@@ -688,7 +761,7 @@ def _build_encoded_pbr(
                 solver.add(has_out_f(ci, fi) == z3.BoolVal(out_has, ctx=ctx))
                 solver.add(req_out_f(ci, fi) == z3.BoolVal(f_name in tool.out_schema.required_fields, ctx=ctx))
                 if out_has:
-                    ty = _TYPE_TO_INT.get(tool.out_schema.field_types[f_name], 0)
+                    ty = type_id[tool.out_schema.field_types[f_name]]
                     solver.add(ty_out_f(ci, fi) == z3.IntVal(ty, ctx=ctx))
                     if tool.out_schema.field_types[f_name] == "num":
                         lo, hi = tool.out_schema.num_domains[f_name]
@@ -723,6 +796,8 @@ def _build_encoded_pbr(
             add_tracked(f"step_{v}:schema_in", insig_fn(av) == insig_fn(pv))
             add_tracked(f"step_{v}:schema_out", outsig_fn(av) == outsig_fn(pv))
         else:
+            # Draft v1.1 Def. 1 & §3.2:
+            # Input contravariant: primary.in <=_sub cand.in  (F_in(c') <= F_in(t_v))
             add_tracked(
                 f"step_{v}:schema_in",
                 z3.ForAll(
@@ -730,13 +805,17 @@ def _build_encoded_pbr(
                     z3.Implies(
                         z3.And(f_var >= 0, f_var < n_fields),
                         z3.And(
+                            z3.Implies(has_in_f(av, f_var), has_in_f(pv, f_var)),
                             z3.Implies(req_in_f(av, f_var), req_in_f(pv, f_var)),
                             z3.Implies(
                                 z3.And(has_in_f(pv, f_var), has_in_f(av, f_var)),
                                 z3.And(
                                     ty_in_f(av, f_var) == ty_in_f(pv, f_var),
                                     z3.Implies(
-                                        ty_in_f(pv, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                        z3.And(
+                                            ty_in_f(pv, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                            ty_in_f(av, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                        ),
                                         z3.And(
                                             lo_in_f(av, f_var) <= lo_in_f(pv, f_var),
                                             hi_in_f(av, f_var) >= hi_in_f(pv, f_var),
@@ -748,6 +827,7 @@ def _build_encoded_pbr(
                     ),
                 ),
             )
+            # Output covariant: cand.out <=_sub primary.out  (F_out(t_v) <= F_out(c'))
             add_tracked(
                 f"step_{v}:schema_out",
                 z3.ForAll(
@@ -755,13 +835,17 @@ def _build_encoded_pbr(
                     z3.Implies(
                         z3.And(f_var >= 0, f_var < n_fields),
                         z3.And(
+                            z3.Implies(has_out_f(pv, f_var), has_out_f(av, f_var)),
                             z3.Implies(req_out_f(pv, f_var), req_out_f(av, f_var)),
                             z3.Implies(
                                 z3.And(has_out_f(pv, f_var), has_out_f(av, f_var)),
                                 z3.And(
                                     ty_out_f(av, f_var) == ty_out_f(pv, f_var),
                                     z3.Implies(
-                                        ty_out_f(pv, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                        z3.And(
+                                            ty_out_f(pv, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                            ty_out_f(av, f_var) == z3.IntVal(_NUM_TYPE_ID, ctx=ctx),
+                                        ),
                                         z3.And(
                                             lo_out_f(pv, f_var) <= lo_out_f(av, f_var),
                                             hi_out_f(av, f_var) <= hi_out_f(pv, f_var),
@@ -974,7 +1058,13 @@ def solve_pbr(
         mus_ok: bool | None = None
         if verify_mus:
             mus_ok = verify_mus_minimality(
-                instance, fault_steps, mus, variant=variant, mode=mode, schema_mode=schema_mode
+                instance,
+                fault_steps,
+                mus,
+                variant=variant,
+                mode=mode,
+                schema_mode=schema_mode,
+                timeout_ms=timeout_ms,
             )
         return SolveResult(
             query=query_label,

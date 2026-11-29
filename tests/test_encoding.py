@@ -791,3 +791,321 @@ def test_bench_timeout_rows_modes_and_n1000_pbr_skip(
     assert "超时总数" in report and "`2/2`" in report
     assert "n=1000" in report and "未运行" in report
     assert "Skipping PBR at n=1000" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 6. Draft v1.1 Open-Record Structural Subtyping Tests (F_tau2 <= F_tau1)
+# ---------------------------------------------------------------------------
+
+
+def _mk_single_step_instance(
+    primary_in: SchemaSpec,
+    primary_out: SchemaSpec,
+    cand_in: SchemaSpec,
+    cand_out: SchemaSpec,
+    fields: tuple[str, ...],
+    *,
+    mode: str = "B",
+    schema_mode: str = "sub",
+    primary_clr: frozenset[str] = frozenset({"PUBLIC"}),
+    cand_clr: frozenset[str] = frozenset({"PUBLIC"}),
+    clr_max: frozenset[str] = frozenset({"PUBLIC", "INTERNAL"}),
+) -> RecoveryInstance:
+    primary = ToolContract(
+        name="primary_v0",
+        in_schema=primary_in,
+        out_schema=primary_out,
+        clearance=primary_clr,
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    cand = ToolContract(
+        name="cand_v0",
+        in_schema=cand_in,
+        out_schema=cand_out,
+        clearance=cand_clr,
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    return RecoveryInstance(
+        plan=PlanDAG(steps=("v0",)),
+        primary_map={"v0": primary},
+        catalog=(cand,),
+        budget=BudgetSpec(step_budget={"v0": 1}, global_budget=(2,)),
+        policy=PolicySpec(allow_sub={"v0": True}, clr_max={"v0": clr_max}),
+        field_universe=fields,
+        schema_mode=schema_mode,  # type: ignore[arg-type]
+        clearance_mode=mode,  # type: ignore[arg-type]
+    )
+
+
+def test_v11_open_record_width_subtyping_accepts_extra_out_and_narrower_in() -> None:
+    """v1.1 Def. 1: F_in(c') <= F_in(t) (contravariant) and F_out(t) <= F_out(c') (covariant) => SAT."""
+    p_in = _simple_schema("in_p", req=("uid",), extra=("opt_hint",), num_doms={"amount": (10, 100)})
+    c_in = _simple_schema("in_c", req=("uid",), num_doms={"amount": (0, 200)})  # drops opt_hint => F_in(c) subset F_in(p)
+    p_out = _simple_schema("out_p", req=("id",), extra=("opt_tag",), num_doms={"score": (0, 100)})
+    c_out = _simple_schema(
+        "out_c", req=("id",), extra=("opt_tag", "extra_meta"), num_doms={"score": (10, 90)}
+    )  # covers opt_tag + adds extra_meta => F_out(p) subset F_out(c)
+    fields = ("uid", "opt_hint", "amount", "id", "opt_tag", "score", "extra_meta")
+
+    for clr_mode in ("A", "B"):
+        inst = _mk_single_step_instance(
+            p_in,
+            p_out,
+            c_in,
+            c_out,
+            fields,
+            mode=clr_mode,
+            cand_clr=frozenset({"PUBLIC"}) if clr_mode == "A" else frozenset({"PUBLIC", "INTERNAL"}),
+        )
+        assert bruteforce_solve_ssr(inst, "v0", mode=clr_mode, schema_mode="sub").status == "SAT"  # type: ignore[arg-type]
+        for var in ALL_VARIANTS:
+            res = solve_ssr(inst, "v0", variant=var, mode=clr_mode, schema_mode="sub")  # type: ignore[arg-type]
+            assert res.status == "SAT"
+            assert res.witness == {"v0": "cand_v0"}
+            assert res.witness_verified is True
+
+
+def test_v11_open_record_rejects_missing_declared_optional_output_field() -> None:
+    """v1.1 golden update: omitting a declared optional output field violates F_out(t) <= F_out(c')."""
+    p_in = _simple_schema("in_v1", req=("uid",))
+    # Primary output declares optional numeric field opt_score in [0, 100]
+    p_out = _simple_schema("out_v1", req=("id",), num_doms={"opt_score": (0, 100)})
+    # Candidate output omits opt_score completely (v1 falsely accepted; v1.1 MUST reject!)
+    c_out = _simple_schema("out_v1", req=("id",))
+    fields = ("uid", "id", "opt_score")
+
+    assert not c_out.is_subtype_of(p_out)
+    inst = _mk_single_step_instance(p_in, p_out, p_in, c_out, fields)
+    assert bruteforce_solve_ssr(inst, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert res.status == "UNSAT", f"{var} failed to enforce F_out(t) <= F_out(c')"
+        assert res.mus == ("step_v0:schema_out",)
+        assert res.mus_minimality_verified is True
+
+
+def test_v11_open_record_rejects_undeclared_optional_input_field() -> None:
+    """v1.1 golden update: candidate declaring an extra optional input field violates F_in(c') <= F_in(t)."""
+    # Primary input only declares uid
+    p_in = _simple_schema("in_v1", req=("uid",))
+    # Candidate input adds optional constrained field opt_limit (v1 falsely accepted; v1.1 MUST reject!)
+    c_in = _simple_schema("in_v1", req=("uid",), num_doms={"opt_limit": (0, 10)})
+    p_out = _simple_schema("out_v1", req=("id",))
+    fields = ("uid", "opt_limit", "id")
+
+    assert not p_in.is_subtype_of(c_in)
+    inst = _mk_single_step_instance(p_in, p_out, c_in, p_out, fields)
+    assert bruteforce_solve_ssr(inst, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert res.status == "UNSAT", f"{var} failed to enforce F_in(c') <= F_in(t)"
+        assert res.mus == ("step_v0:schema_in",)
+        assert res.mus_minimality_verified is True
+
+
+def test_v11_subtyping_preorder_transitivity_and_antisymmetry() -> None:
+    """v1.1 Def. 1 order axioms: reflexivity, transitivity (fixing v1 counterexample), and 4-tuple antisymmetry."""
+    # v1 transitivity counterexample: A = {x, y:[0,10]}, B = {x}, C = {x, y:[20,30]}
+    sch_a = _simple_schema("sig_a", req=("x",), num_doms={"y": (0, 10)})
+    sch_b = _simple_schema("sig_b", req=("x",))
+    sch_c = _simple_schema("sig_c", req=("x",), num_doms={"y": (20, 30)})
+    assert sch_a.is_subtype_of(sch_a)  # reflexive
+    assert sch_a.is_subtype_of(sch_b)  # width subtyping: {x} <= {x, y}
+    assert not sch_b.is_subtype_of(sch_c)  # v1.1 blocks B <= C because {x, y} not <= {x}
+    assert not sch_a.is_subtype_of(sch_c)  # disjoint numeric intervals
+
+    # Genuine transitive chain: narrow <= mid <= wide
+    s_narrow = _simple_schema("s1", req=("x", "y"), extra=("z",), num_doms={"y": (20, 30)})
+    s_mid = _simple_schema("s2", req=("x",), num_doms={"y": (10, 40)})
+    s_wide = _simple_schema("s3", req=("x",))
+    assert s_narrow.is_subtype_of(s_mid)
+    assert s_mid.is_subtype_of(s_wide)
+    assert s_narrow.is_subtype_of(s_wide)
+
+    # Preorder on 5-tuple (different sig, identical 4-tuple => mutual subtypes)
+    s_dup = _simple_schema("s1_renamed", req=("x", "y"), extra=("z",), num_doms={"y": (20, 30)})
+    assert s_narrow.is_subtype_of(s_dup) and s_dup.is_subtype_of(s_narrow)
+
+    # Empty schema is top supertype; non-empty is subtype of empty, not vice versa
+    s_empty = SchemaSpec(sig="empty")
+    assert s_wide.is_subtype_of(s_empty)
+    assert not s_empty.is_subtype_of(s_wide)
+    inst_top = _mk_single_step_instance(s_wide, s_empty, s_empty, s_wide, ("x",))
+    assert bruteforce_solve_ssr(inst_top, "v0", schema_mode="sub").status == "SAT"
+    for var in ALL_VARIANTS:
+        assert solve_ssr(inst_top, "v0", variant=var, schema_mode="sub").status == "SAT"
+
+
+def test_v11_numeric_interval_boundaries_in_and_out() -> None:
+    """Numeric interval inclusion: exact boundaries, optional numeric fields, and signed violations."""
+    p_in = _simple_schema("in_p", req=("uid",), num_doms={"qty": (-50, 50)})
+    p_out = _simple_schema("out_p", req=("id",), num_doms={"temp": (-200, 200)})
+    fields = ("uid", "qty", "id", "temp")
+
+    # 1. Exact boundary match => SAT
+    c_exact_in = _simple_schema("in_c", req=("uid",), num_doms={"qty": (-50, 50)})
+    c_exact_out = _simple_schema("out_c", req=("id",), num_doms={"temp": (-200, 200)})
+    inst_exact = _mk_single_step_instance(p_in, p_out, c_exact_in, c_exact_out, fields)
+    assert bruteforce_solve_ssr(inst_exact, "v0", schema_mode="sub").status == "SAT"
+    for var in ALL_VARIANTS:
+        assert solve_ssr(inst_exact, "v0", variant=var, schema_mode="sub").status == "SAT"
+
+    # 2. Input contravariance violation: cand lower bound -49 > primary -50 (even on optional qty!) => UNSAT schema_in
+    c_narrow_in = _simple_schema("in_c", req=("uid",), num_doms={"qty": (-49, 100)})
+    inst_bad_in = _mk_single_step_instance(p_in, p_out, c_narrow_in, c_exact_out, fields)
+    assert bruteforce_solve_ssr(inst_bad_in, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst_bad_in, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert res.status == "UNSAT"
+        assert res.mus == ("step_v0:schema_in",)
+        assert res.mus_minimality_verified is True
+
+    # 3. Output covariance violation: cand upper bound 201 > primary 200 (on optional temp!) => UNSAT schema_out
+    c_wide_out = _simple_schema("out_c", req=("id",), num_doms={"temp": (-100, 201)})
+    inst_bad_out = _mk_single_step_instance(p_in, p_out, c_exact_in, c_wide_out, fields)
+    assert bruteforce_solve_ssr(inst_bad_out, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst_bad_out, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert res.status == "UNSAT"
+        assert res.mus == ("step_v0:schema_out",)
+        assert res.mus_minimality_verified is True
+
+
+def test_v11_depth_field_type_mismatch_rejected() -> None:
+    """Depth type equality: matching declared field set with mismatched base type fails schema_in/out."""
+    p_in = SchemaSpec(
+        sig="in_p",
+        fields=frozenset({"uid", "flag"}),
+        required_fields=frozenset({"uid"}),
+        field_types={"uid": "str", "flag": "bool"},
+    )
+    c_in_bad_ty = SchemaSpec(
+        sig="in_c",
+        fields=frozenset({"uid", "flag"}),
+        required_fields=frozenset({"uid"}),
+        field_types={"uid": "str", "flag": "str"},  # bool != str on optional field
+    )
+    p_out = SchemaSpec(
+        sig="out_p",
+        fields=frozenset({"id", "state"}),
+        required_fields=frozenset({"id"}),
+        field_types={"id": "str", "state": "enum"},
+    )
+    c_out_bad_ty = SchemaSpec(
+        sig="out_c",
+        fields=frozenset({"id", "state"}),
+        required_fields=frozenset({"id"}),
+        field_types={"id": "str", "state": "str"},  # enum != str on optional field
+    )
+    fields = ("uid", "flag", "id", "state")
+
+    inst_in = _mk_single_step_instance(p_in, p_out, c_in_bad_ty, p_out, fields)
+    inst_out = _mk_single_step_instance(p_in, p_out, p_in, c_out_bad_ty, fields)
+    assert bruteforce_solve_ssr(inst_in, "v0", schema_mode="sub").status == "UNSAT"
+    assert bruteforce_solve_ssr(inst_out, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        r_in = solve_ssr(inst_in, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        r_out = solve_ssr(inst_out, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert r_in.status == "UNSAT" and r_in.mus == ("step_v0:schema_in",) and r_in.mus_minimality_verified
+        assert r_out.status == "UNSAT" and r_out.mus == ("step_v0:schema_out",) and r_out.mus_minimality_verified
+
+
+def test_v11_sig_vs_sub_mode_consistency_and_divergence() -> None:
+    """Verify exact agreement when identical and clean divergence between sig and sub across BF/BV/INT/QUANT."""
+    p_in = _simple_schema("sig_in_1", req=("uid",), extra=("opt_a",), num_doms={"amt": (10, 50)})
+    p_out = _simple_schema("sig_out_1", req=("id",), extra=("opt_b",), num_doms={"amt": (10, 50)})
+    fields = ("uid", "opt_a", "amt", "id", "opt_b", "extra_c")
+
+    # Case 1: Identical sig & identical structure => SAT in both sig and sub
+    inst_same = _mk_single_step_instance(p_in, p_out, p_in, p_out, fields)
+    # Case 2: Same sig, but candidate output drops optional opt_b => SAT in sig, UNSAT in sub
+    c_out_missing_opt = _simple_schema("sig_out_1", req=("id",), num_doms={"amt": (10, 50)})
+    inst_sig_only = _mk_single_step_instance(p_in, p_out, p_in, c_out_missing_opt, fields)
+    # Case 3: Different sig, but valid v1.1 structural subtype => UNSAT in sig, SAT in sub
+    c_in_sub = _simple_schema("sig_in_2", req=("uid",), num_doms={"amt": (0, 100)})
+    c_out_sub = _simple_schema("sig_out_2", req=("id",), extra=("opt_b", "extra_c"), num_doms={"amt": (20, 40)})
+    inst_sub_only = _mk_single_step_instance(p_in, p_out, c_in_sub, c_out_sub, fields)
+
+    cases = [
+        (inst_same, "SAT", "SAT"),
+        (inst_sig_only, "SAT", "UNSAT"),
+        (inst_sub_only, "UNSAT", "SAT"),
+    ]
+    for inst, exp_sig, exp_sub in cases:
+        assert bruteforce_solve_ssr(inst, "v0", schema_mode="sig").status == exp_sig
+        assert bruteforce_solve_ssr(inst, "v0", schema_mode="sub").status == exp_sub
+        for var in ALL_VARIANTS:
+            r_sig = solve_ssr(inst, "v0", variant=var, schema_mode="sig", verify_mus=(exp_sig == "UNSAT"))
+            r_sub = solve_ssr(inst, "v0", variant=var, schema_mode="sub", verify_mus=(exp_sub == "UNSAT"))
+            assert r_sig.status == exp_sig
+            assert r_sub.status == exp_sub
+            if exp_sig == "UNSAT":
+                assert r_sig.mus_minimality_verified is True
+            if exp_sub == "UNSAT":
+                assert r_sub.mus_minimality_verified is True
+
+
+def test_v11_all_mode_isolation_gadget_and_auto_field_universe() -> None:
+    """Draft v1.1 Lemma 2: disjoint exclusive fields isolate steps across all 4 (sig/sub x A/B) modes,
+    even when custom field names are omitted from instance.field_universe."""
+    sch0 = SchemaSpec(
+        sig="iso_v0",
+        fields=frozenset({"f_v0"}),
+        required_fields=frozenset({"f_v0"}),
+        field_types={"f_v0": "bool"},
+    )
+    sch1 = SchemaSpec(
+        sig="iso_v1",
+        fields=frozenset({"f_v1"}),
+        required_fields=frozenset({"f_v1"}),
+        field_types={"f_v1": "bool"},
+    )
+    mk = lambda nm, sch: ToolContract(
+        name=nm,
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset(),
+        permissions=frozenset(),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    # Intentionally keep default field_universe (which lacks f_v0, f_v1) to verify auto-extension soundness
+    inst_sat = RecoveryInstance(
+        plan=PlanDAG(steps=("v0", "v1")),
+        primary_map={"v0": mk("p0", sch0), "v1": mk("p1", sch1)},
+        catalog=(mk("c0", sch0), mk("c1", sch1)),
+        budget=BudgetSpec(step_budget={"v0": 1, "v1": 1}, global_budget=(2,)),
+        policy=PolicySpec(
+            allow_sub={"v0": True, "v1": True},
+            clr_max={"v0": frozenset(), "v1": frozenset()},
+        ),
+    )
+    # With conflict (c0, c1), isolation forces v0->c0 and v1->c1 so PBR MUST be UNSAT in all 4 modes!
+    inst_unsat = RecoveryInstance(
+        plan=PlanDAG(steps=("v0", "v1")),
+        primary_map={"v0": mk("p0", sch0), "v1": mk("p1", sch1)},
+        catalog=(mk("c0", sch0), mk("c1", sch1)),
+        budget=BudgetSpec(step_budget={"v0": 1, "v1": 1}, global_budget=(2,)),
+        policy=PolicySpec(
+            conflicts=frozenset({("c0", "c1"), ("c1", "c0")}),
+            allow_sub={"v0": True, "v1": True},
+            clr_max={"v0": frozenset(), "v1": frozenset()},
+        ),
+    )
+
+    for sm in ("sig", "sub"):
+        for cm in ("A", "B"):
+            assert bruteforce_solve_pbr(inst_sat, ("v0", "v1"), mode=cm, schema_mode=sm).status == "SAT"  # type: ignore[arg-type]
+            assert bruteforce_solve_pbr(inst_unsat, ("v0", "v1"), mode=cm, schema_mode=sm).status == "UNSAT"  # type: ignore[arg-type]
+            for var in ALL_VARIANTS:
+                rs = solve_pbr(inst_sat, ("v0", "v1"), variant=var, mode=cm, schema_mode=sm)  # type: ignore[arg-type]
+                ru = solve_pbr(inst_unsat, ("v0", "v1"), variant=var, mode=cm, schema_mode=sm, verify_mus=True)  # type: ignore[arg-type]
+                assert rs.status == "SAT" and rs.witness == {"v0": "c0", "v1": "c1"} and rs.witness_verified
+                assert ru.status == "UNSAT" and "comp:conflict_v0_v1" in ru.mus and ru.mus_minimality_verified
