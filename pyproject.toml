@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recovery-decidability"
+version = "0.1.0"
+description = "Z3/SMT decidability analysis prototype for constrained recovery catalogs (P8)"
+requires-python = ">=3.12"
+dependencies = [
+    "z3-solver>=4.13",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+p8 = "decidability.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"
+
+[tool.uv]
+find-links = [".local_wheels"]
+environments = ["sys_platform == 'darwin'"]
