@@ -11,12 +11,14 @@ Covers:
 
 from __future__ import annotations
 
+import csv
 import json
 
 import pytest
 
-from decidability.cli import main as cli_main
+from decidability.cli import CSV_FIELDS, main as cli_main
 from decidability.encoding import (
+    SolveResult,
     VariantType,
     compute_bitwidths,
     solve,
@@ -721,3 +723,71 @@ def test_json_roundtrip_and_cli_solve(capsys: pytest.CaptureFixture[str]) -> Non
     assert payload["variant"] == "BV"
     assert payload["status"] == "SAT"
     assert payload["witness_verified"] is True
+
+
+def test_large_generator_is_seeded_and_preserves_regimes() -> None:
+    """The n=1000 generator is deterministic and keeps the requested distribution semantics."""
+    expected = {
+        "SAT-easy": "SAT",
+        "SAT-tight": "SAT",
+        "UNSAT-conflict": "UNSAT",
+    }
+    for regime, status in expected.items():
+        first, first_steps = generate_instance(
+            n=1000, query="SSR", regime=regime, mode="B", seed=2028  # type: ignore[arg-type]
+        )
+        second, second_steps = generate_instance(
+            n=1000, query="SSR", regime=regime, mode="B", seed=2028  # type: ignore[arg-type]
+        )
+        assert len(first.catalog) == len(second.catalog) == 1000
+        assert first_steps == second_steps
+        assert first.to_dict() == second.to_dict()
+        assert bruteforce_solve_ssr(first, first_steps[0]).status == status
+
+
+def test_bench_timeout_rows_modes_and_n1000_pbr_skip(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mocked TIMEOUT results retain perf_small columns and each requested mode."""
+    out_path = tmp_path / "perf.csv"
+    report_path = tmp_path / "report.md"
+
+    def fake_solve(*args: object, **kwargs: object) -> SolveResult:
+        return SolveResult(
+            query=kwargs["query"],  # type: ignore[arg-type]
+            variant=kwargs["variant"],  # type: ignore[arg-type]
+            status="TIMEOUT",
+            encode_ms=1.0,
+            solve_ms=2.0,
+            total_ms=3.0,
+            timed_out=True,
+        )
+
+    monkeypatch.setattr("decidability.cli.solve", fake_solve)
+    rc = cli_main(
+        [
+            "bench",
+            "--n-list", "1000",
+            "--queries", "SSR,PBR",
+            "--variants", "BV",
+            "--regimes", "SAT-easy",
+            "--modes", "A,B",
+            "--timeout", "1",
+            "--out", str(out_path),
+            "--report", str(report_path),
+        ]
+    )
+    assert rc == 0
+    with out_path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        rows = list(reader)
+        assert tuple(reader.fieldnames or ()) == CSV_FIELDS
+    assert len(rows) == 2
+    assert {row["mode"] for row in rows} == {"A", "B"}
+    assert all(row["status"] == "TIMEOUT" and row["timeout"] == "True" for row in rows)
+    report = report_path.read_text(encoding="utf-8")
+    assert "超时总数" in report and "`2/2`" in report
+    assert "n=1000" in report and "未运行" in report
+    assert "Skipping PBR at n=1000" in capsys.readouterr().out

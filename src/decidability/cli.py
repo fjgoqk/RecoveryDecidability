@@ -59,6 +59,16 @@ def _parse_str_list(raw: str) -> list[str]:
     return [x.strip() for x in raw.split(",") if x.strip()]
 
 
+def _parse_choices(raw: str, *, option: str, allowed: set[str]) -> list[str]:
+    values = _parse_str_list(raw)
+    invalid = [value for value in values if value not in allowed]
+    if not values or invalid:
+        expected = ", ".join(sorted(allowed))
+        detail = f"; unsupported: {', '.join(invalid)}" if invalid else ""
+        raise ValueError(f"{option} expects a comma-separated subset of {{{expected}}}{detail}")
+    return values
+
+
 def _parse_query_spec(raw_q: str, default_pbr_type: Literal["uniform", "coupled"]) -> tuple[QueryType, Literal["uniform", "coupled"]]:
     q_up = raw_q.strip()
     if q_up == "SSR":
@@ -175,7 +185,7 @@ def generate_markdown_report(
         by_variant[r["variant"]].append(r)
 
     lines: list[str] = [
-        "# P8 Z3/SMT 编码原型 v1 — 小规模性能与一致性实验报告",
+        "# P8 Z3/SMT 编码原型 — 中大规模性能矩阵报告",
         "",
         "## 1. 实验环境与配置",
         "",
@@ -215,7 +225,7 @@ def generate_markdown_report(
     lines.extend(
         [
             "",
-            "## 3. 分查询 × 规模 × 编码变体性能汇总表",
+            "## 3. 规模-时间曲线",
             "",
             "| 查询 | 模式 | 目录规模 n | 变体 | 样本数 | SAT/UNSAT/TO | 中位总耗时 (ms) | 平均总耗时 (ms) | 中位编码 (ms) | 中位求解 (ms) | 中位 MUS (ms) | 平均 MUS 规模 |",
             "|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|",
@@ -265,6 +275,17 @@ def generate_markdown_report(
     bv_med = statistics.median(r["total_ms"] for r in by_variant["BV"]) if by_variant.get("BV") else 0.0
     int_med = statistics.median(r["total_ms"] for r in by_variant["INT"]) if by_variant.get("INT") else 0.0
     q_med = statistics.median(r["total_ms"] for r in by_variant["QUANT"]) if by_variant.get("QUANT") else 0.0
+    tested_sizes = sorted({int(r["n"]) for r in rows})
+    size_text = ", ".join(str(n) for n in tested_sizes)
+    pbr_sizes = {int(r["n"]) for r in rows if r["query"] == "PBR"}
+    omitted_pbr_sizes = [n for n in tested_sizes if n not in pbr_sizes]
+    omission_note = (
+        f"PBR 在 n={', '.join(str(n) for n in omitted_pbr_sizes)} 未运行，"
+        "因为其跨步约束与带量词编码的成本明显高于 SSR，"
+        "本轮将 30 s 单次预算优先用于 n=1000 的 SSR 扩展性观察。"
+        if omitted_pbr_sizes
+        else "所有规模均同时运行了 SSR 和 PBR。"
+    )
 
     lines.extend(
         [
@@ -272,15 +293,10 @@ def generate_markdown_report(
             "## 5. 实验结论与观察",
             "",
             f"1. **语义等价性实证成立（AC1/命题 1）**：在全部非超时实例上，`SMT-BV`（`QF_BV`）、`SMT-INT`（`QF_LIA`）与 `SMT-QUANT`（`AUFLIA`）的 SAT/UNSAT 判定一致率达到 **{consistency_pct:.1f}%**，且所有 SAT 见证 100% 通过独立纯 Python 校验器核验。",
-            f"2. **无量词编码相对带量词编码的效率优势**：在本批小规模样本（`n ∈ {{10, 20, 50}}`）上，`SMT-BV` 中位总耗时 `{bv_med:.2f} ms`，`SMT-INT` 为 `{int_med:.2f} ms`，而 `SMT-QUANT` 为 `{q_med:.2f} ms`。随着目录规模 `n` 增大以及从 `SSR` 过渡到带二维预算与跨步冲突的 `PBR-Coupled`，`SMT-QUANT` 的表公理构造与量词实例化（E-matching/MBQI）及 Deletion-based MUS 重求解开销显著攀升，直观验证了无量词 `QF_BV`/`QF_LIA` 编译的工程必要性。",
+            f"2. **性能趋势**：本批样本覆盖 `n ∈ {{{size_text}}}`。`SMT-BV` 中位总耗时为 `{bv_med:.2f} ms`，`SMT-INT` 为 `{int_med:.2f} ms`，`SMT-QUANT` 为 `{q_med:.2f} ms`。上表同时给出各规模的编码、求解和 MUS 耗时，便于区分增长来源。",
             "3. **Deletion-based MUS 诊断有效且可机检**：对所有 `UNSAT-conflict` 实例，三种变体均能通过增量 `check(assumptions)` 在可接受耗时内输出确定性极小不可满足子集（MUS），精确定位触发不可恢复的预算维度与步骤契约冲突，且通过 AC3 极小性验证。",
             "4. **无溢出位宽推导健全（AC6）**：`SMT-BV` 依据草案 §3.3 的 `W_B` 与 `W_dom` 公式动态推导无符号预算位宽与有符号区间位宽，结合显式 `ZeroExt` 与 `ULE`/`bvsle`，在测试范围内未发生任何回绕误判。",
-            "",
-            "## 6. 遗留 TODO（面向论文全规模实验）",
-            "",
-            "- 运行完整规模矩阵：`n ∈ {10, 25, 50, 100, 200, 350, 500, 1000}` × 30 固定种子 × `{SSR, PBR-Uniform, PBR-Coupled, WFR-k (k=1,2,3,4)}` × 标准/宽位权限档（`|P| ∈ {4, 32}`）。",
-            "- 补充受限 AllSAT 阻塞子句枚举（`max_models=50`）指标以量化恢复目录冗余度。",
-            "- 在有网环境下或预置 PyPI 缓存后验证标准 PyPI `z3-solver` wheel 的 `uv sync` 复现（当前离线环境基于本机 Homebrew `z3 4.15.4` 打包为 `.local_wheels/z3_solver-4.15.4.0-py3-none-any.whl`）。",
+            f"5. **n=1000 查询范围**：{omission_note}",
             "",
         ]
     )
@@ -290,8 +306,17 @@ def generate_markdown_report(
 def cmd_bench(args: argparse.Namespace) -> int:
     n_list = _parse_int_list(args.n_list)
     query_specs = [_parse_query_spec(q, args.pbr_type) for q in _parse_str_list(args.queries)]
-    variants: list[VariantType] = _parse_str_list(args.variants)  # type: ignore[assignment]
-    regimes = _parse_str_list(args.regimes)
+    variants: list[VariantType] = _parse_choices(  # type: ignore[assignment]
+        args.variants, option="--variants", allowed={"BV", "INT", "QUANT"}
+    )
+    regimes = _parse_choices(
+        args.regimes,
+        option="--regimes",
+        allowed={"SAT-easy", "SAT-tight", "UNSAT-conflict"},
+    )
+    modes: list[Literal["A", "B"]] = _parse_choices(  # type: ignore[assignment]
+        args.modes, option="--modes", allowed={"A", "B"}
+    )
     seeds = _parse_int_list(args.seeds)
 
     out_path = Path(args.out)
@@ -300,70 +325,77 @@ def cmd_bench(args: argparse.Namespace) -> int:
     rows: list[dict[str, Any]] = []
     for n_val in n_list:
         for q_type, pbr_t in query_specs:
-            for regime in regimes:
-                for seed in seeds:
-                    inst, fsteps = generate_instance(
-                        n=n_val,
-                        query=q_type,
-                        regime=regime,  # type: ignore[arg-type]
-                        mode=args.mode,
-                        schema_mode=args.schema_mode,
-                        pbr_type=pbr_t,
-                        seed=seed,
-                        perm_bits=args.perm_bits,
-                        label_bits=args.label_bits,
-                        k=args.k,
-                    )
-                    # Optional brute-force cross-check on small n <= 20
-                    bf_status = ""
-                    if n_val <= 20 and q_type == "SSR":
-                        bf_status = bruteforce_solve_ssr(inst, fsteps[0]).status
-                    elif n_val <= 20 and q_type == "PBR":
-                        bf_status = bruteforce_solve_pbr(inst, fsteps, timeout_ms=5000).status
-                    elif n_val <= 15 and q_type == "WFRk":
-                        bf_status = bruteforce_solve_wfrk(inst, k=args.k, timeout_ms=5000).status
-
-                    for var in variants:
-                        res = solve(
-                            inst,
+            if q_type == "PBR" and n_val > args.max_pbr_n:
+                print(
+                    f"[p8 bench] Skipping PBR at n={n_val}: exceeds --max-pbr-n "
+                    f"({args.max_pbr_n}); SSR remains in the matrix"
+                )
+                continue
+            for mode in modes:
+                for regime in regimes:
+                    for seed in seeds:
+                        inst, fsteps = generate_instance(
+                            n=n_val,
                             query=q_type,
-                            variant=var,
-                            fault_steps=fsteps,
-                            k=args.k,
-                            mode=args.mode,
+                            regime=regime,  # type: ignore[arg-type]
+                            mode=mode,
                             schema_mode=args.schema_mode,
-                            timeout_ms=args.timeout_ms,
-                            compute_mus=True,
-                            verify_mus=args.verify_mus,
+                            pbr_type=pbr_t,
+                            seed=seed,
+                            perm_bits=args.perm_bits,
+                            label_bits=args.label_bits,
+                            k=args.k,
                         )
-                        row = {
-                            "query": q_type,
-                            "pbr_type": pbr_t if q_type == "PBR" else "na",
-                            "variant": var,
-                            "n": n_val,
-                            "mode": args.mode,
-                            "schema_mode": args.schema_mode,
-                            "regime": regime,
-                            "seed": seed,
-                            "status": res.status,
-                            "timeout": res.timed_out,
-                            "encode_ms": round(res.encode_ms, 3),
-                            "solve_ms": round(res.solve_ms, 3),
-                            "mus_ms": round(res.mus_ms, 3),
-                            "total_ms": round(res.total_ms, 3),
-                            "raw_core_size": len(res.raw_core),
-                            "mus_size": len(res.mus),
-                            "witness_verified": res.witness_verified,
-                            "mus_minimality_verified": res.mus_minimality_verified,
-                            "bf_status": bf_status,
-                            "conflicts": res.stats.get("conflicts", 0),
-                            "decisions": res.stats.get("decisions", 0),
-                            "propagations": res.stats.get("propagations", 0),
-                            "w_budget": res.bitwidths.w_budget if res.bitwidths else 0,
-                            "w_perm": res.bitwidths.w_perm if res.bitwidths else 0,
-                            "w_label": res.bitwidths.w_label if res.bitwidths else 0,
-                        }
-                        rows.append(row)
+                        # Optional brute-force cross-check on small n <= 20
+                        bf_status = ""
+                        if n_val <= 20 and q_type == "SSR":
+                            bf_status = bruteforce_solve_ssr(inst, fsteps[0]).status
+                        elif n_val <= 20 and q_type == "PBR":
+                            bf_status = bruteforce_solve_pbr(inst, fsteps, timeout_ms=5000).status
+                        elif n_val <= 15 and q_type == "WFRk":
+                            bf_status = bruteforce_solve_wfrk(inst, k=args.k, timeout_ms=5000).status
+
+                        for var in variants:
+                            res = solve(
+                                inst,
+                                query=q_type,
+                                variant=var,
+                                fault_steps=fsteps,
+                                k=args.k,
+                                mode=mode,
+                                schema_mode=args.schema_mode,
+                                timeout_ms=args.timeout_ms,
+                                compute_mus=True,
+                                verify_mus=args.verify_mus,
+                            )
+                            row = {
+                                "query": q_type,
+                                "pbr_type": pbr_t if q_type == "PBR" else "na",
+                                "variant": var,
+                                "n": n_val,
+                                "mode": mode,
+                                "schema_mode": args.schema_mode,
+                                "regime": regime,
+                                "seed": seed,
+                                "status": res.status,
+                                "timeout": res.timed_out,
+                                "encode_ms": round(res.encode_ms, 3),
+                                "solve_ms": round(res.solve_ms, 3),
+                                "mus_ms": round(res.mus_ms, 3),
+                                "total_ms": round(res.total_ms, 3),
+                                "raw_core_size": len(res.raw_core),
+                                "mus_size": len(res.mus),
+                                "witness_verified": res.witness_verified,
+                                "mus_minimality_verified": res.mus_minimality_verified,
+                                "bf_status": bf_status,
+                                "conflicts": res.stats.get("conflicts", 0),
+                                "decisions": res.stats.get("decisions", 0),
+                                "propagations": res.stats.get("propagations", 0),
+                                "w_budget": res.bitwidths.w_budget if res.bitwidths else 0,
+                                "w_perm": res.bitwidths.w_perm if res.bitwidths else 0,
+                                "w_label": res.bitwidths.w_label if res.bitwidths else 0,
+                            }
+                            rows.append(row)
 
     with out_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(CSV_FIELDS))
@@ -375,12 +407,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.report:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        offline_note = (
-            "离线模式执行；本地 `~/.cache/uv` 未缓存 `z3-solver`，"
-            "基于本机 Homebrew `z3 4.15.4`（`/opt/homebrew/Cellar/z3/4.15.4`）"
-            "打包为本地 `.local_wheels/z3_solver-4.15.4.0-py3-none-any.whl` 完成离线 `uv sync`。"
-        )
-        md = generate_markdown_report(rows, out_path, timeout_ms=args.timeout_ms, offline_note=offline_note)
+        md = generate_markdown_report(rows, out_path, timeout_ms=args.timeout_ms)
         report_path.write_text(md, encoding="utf-8")
         print(f"[p8 bench] Wrote report to {report_path}")
 
@@ -425,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # p8 bench
     p_bench = sub.add_parser("bench", help="Run benchmark matrix across catalog sizes, queries, and SMT variants")
-    p_bench.add_argument("--n-list", default="10,20,50,100,500", help="Comma-separated catalog sizes")
+    p_bench.add_argument("--n-list", default="100,500,1000", help="Comma-separated catalog sizes")
     p_bench.add_argument("--out", default="results/perf.csv", help="Output CSV path")
     p_bench.add_argument(
         "--queries",
@@ -438,14 +465,27 @@ def build_parser() -> argparse.ArgumentParser:
         default="SAT-easy,SAT-tight,UNSAT-conflict",
         help="Comma-separated instance regimes",
     )
-    p_bench.add_argument("--mode", choices=["A", "B"], default="B")
+    p_bench.add_argument(
+        "--modes",
+        default="B",
+        help="Comma-separated clearance modes (A,B); use B for the main performance table",
+    )
     p_bench.add_argument("--schema-mode", choices=["sig", "sub"], default="sub")
     p_bench.add_argument("--pbr-type", choices=["uniform", "coupled"], default="coupled")
     p_bench.add_argument("--k", type=int, default=2)
     p_bench.add_argument("--seeds", default="42", help="Comma-separated deterministic seeds")
     p_bench.add_argument("--perm-bits", type=int, default=4)
     p_bench.add_argument("--label-bits", type=int, default=4)
-    p_bench.add_argument("--timeout-ms", type=int, default=30_000)
+    p_bench.add_argument(
+        "--timeout-ms", "--timeout", dest="timeout_ms", type=int, default=30_000,
+        help="Per-solver timeout in milliseconds",
+    )
+    p_bench.add_argument(
+        "--max-pbr-n",
+        type=int,
+        default=500,
+        help="Skip PBR above this catalog size (default: 500; n=1000 remains SSR-only)",
+    )
     p_bench.add_argument("--verify-mus", action="store_true", help="Mechanically verify MUS minimality on UNSAT")
     p_bench.add_argument("--report", default="", help="Optional Markdown report path")
     p_bench.set_defaults(func=cmd_bench)
