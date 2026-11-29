@@ -12,20 +12,25 @@ Covers:
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 
 import pytest
+import z3
 
 from decidability.cli import CSV_FIELDS, main as cli_main
 from decidability.encoding import (
+    W_EFF,
     SolveResult,
     VariantType,
+    _build_encoded_pbr,
     compute_bitwidths,
     solve,
     solve_pbr,
     solve_ssr,
     solve_wfrk,
     verify_mus_minimality,
+    verify_mus_minimality_status,
 )
 from decidability.model import (
     DEFAULT_LABELS,
@@ -1109,3 +1114,457 @@ def test_v11_all_mode_isolation_gadget_and_auto_field_universe() -> None:
                 ru = solve_pbr(inst_unsat, ("v0", "v1"), variant=var, mode=cm, schema_mode=sm, verify_mus=True)  # type: ignore[arg-type]
                 assert rs.status == "SAT" and rs.witness == {"v0": "c0", "v1": "c1"} and rs.witness_verified
                 assert ru.status == "UNSAT" and "comp:conflict_v0_v1" in ru.mus and ru.mus_minimality_verified
+
+
+# ---------------------------------------------------------------------------
+# 7. Draft v1.2 Alignment Tests (Residuals #4-#7: C-Schema Guard, V3 Guards,
+#    Empty Boundaries, C-IdemRO + eff(c) Linkage, AC3 MUS Timeout Classification)
+# ---------------------------------------------------------------------------
+
+
+def test_v12_c_schema_undefined_field_intersection_guard_rejects_and_ignores_undeclared() -> None:
+    """v1.2 Residual #4: C-Schema (sub) compares types/domains strictly on F_sub & F_sup
+    and never accesses undeclared fields or stale metadata outside fields."""
+    # Case 1: Candidate input declares an undeclared field 'ghost_num' absent from primary input
+    p_in = SchemaSpec(
+        sig="in_p",
+        fields=frozenset({"uid"}),
+        required_fields=frozenset({"uid"}),
+        # Stale metadata outside declared `fields` must be strictly ignored
+        field_types={"uid": "str", "ghost_num": "str"},
+        num_domains={"ghost_num": (999, 999)},
+    )
+    c_in_extra = SchemaSpec(
+        sig="in_c",
+        fields=frozenset({"uid", "ghost_num"}),
+        required_fields=frozenset({"uid"}),
+        field_types={"uid": "str", "ghost_num": "num"},
+        num_domains={"ghost_num": (0, 100)},
+    )
+    p_out = _simple_schema("out_p", req=("id",), num_doms={"score": (0, 100)})
+    # Case 2: Candidate output adds extra declared numeric field 'bonus' NOT in primary output (valid open-record!)
+    c_out_extra_valid = _simple_schema(
+        "out_c", req=("id",), num_doms={"score": (10, 90), "bonus": (-50, 50)}
+    )
+    # Case 3: Candidate output omits declared primary numeric field 'score' (must be rejected!)
+    c_out_missing = _simple_schema("out_c_miss", req=("id",))
+    fields = ("uid", "ghost_num", "id", "score", "bonus")
+
+    assert not p_in.is_subtype_of(c_in_extra)
+    assert c_out_extra_valid.is_subtype_of(p_out)
+    assert not c_out_missing.is_subtype_of(p_out)
+
+    inst_bad_in = _mk_single_step_instance(p_in, p_out, c_in_extra, c_out_extra_valid, fields)
+    inst_bad_out = _mk_single_step_instance(p_in, p_out, p_in, c_out_missing, fields)
+    inst_valid = _mk_single_step_instance(p_in, p_out, p_in, c_out_extra_valid, fields)
+
+    assert bruteforce_solve_ssr(inst_bad_in, "v0", schema_mode="sub").status == "UNSAT"
+    assert bruteforce_solve_ssr(inst_bad_out, "v0", schema_mode="sub").status == "UNSAT"
+    assert bruteforce_solve_ssr(inst_valid, "v0", schema_mode="sub").status == "SAT"
+
+    for var in ALL_VARIANTS:
+        r_in = solve_ssr(inst_bad_in, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        r_out = solve_ssr(inst_bad_out, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        r_ok = solve_ssr(inst_valid, "v0", variant=var, schema_mode="sub")
+        assert r_in.status == "UNSAT" and r_in.mus == ("step_v0:schema_in",)
+        assert r_in.mus_status == "MUS-verified" and r_in.mus_minimality_verified is True
+        assert r_out.status == "UNSAT" and r_out.mus == ("step_v0:schema_out",)
+        assert r_out.mus_status == "MUS-verified" and r_out.mus_minimality_verified is True
+        assert r_ok.status == "SAT" and r_ok.witness_verified is True
+
+
+def test_v12_c_schema_dual_num_guard_mixed_num_and_non_num_common_field() -> None:
+    """v1.2 Residual #4/#5: Dual-NUM guard prevents accessing num_domains when only one side
+    declares a shared field as 'num' while the other declares it as 'str'."""
+    p_in = SchemaSpec(
+        sig="in_p",
+        fields=frozenset({"uid", "metric"}),
+        required_fields=frozenset({"uid"}),
+        field_types={"uid": "str", "metric": "num"},
+        num_domains={"metric": (0, 100)},
+    )
+    c_in_str = SchemaSpec(
+        sig="in_c",
+        fields=frozenset({"uid", "metric"}),
+        required_fields=frozenset({"uid"}),
+        field_types={"uid": "str", "metric": "str"},
+    )
+    p_out = SchemaSpec(
+        sig="out_p",
+        fields=frozenset({"id", "code"}),
+        required_fields=frozenset({"id"}),
+        field_types={"id": "str", "code": "str"},
+    )
+    c_out_num = SchemaSpec(
+        sig="out_c",
+        fields=frozenset({"id", "code"}),
+        required_fields=frozenset({"id"}),
+        field_types={"id": "str", "code": "num"},
+        num_domains={"code": (1, 10)},
+    )
+    fields = ("uid", "metric", "id", "code")
+
+    inst_in = _mk_single_step_instance(p_in, p_out, c_in_str, p_out, fields)
+    inst_out = _mk_single_step_instance(p_in, p_out, p_in, c_out_num, fields)
+
+    assert bruteforce_solve_ssr(inst_in, "v0", schema_mode="sub").status == "UNSAT"
+    assert bruteforce_solve_ssr(inst_out, "v0", schema_mode="sub").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        r_in = solve_ssr(inst_in, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        r_out = solve_ssr(inst_out, "v0", variant=var, schema_mode="sub", verify_mus=True)
+        assert r_in.status == "UNSAT" and r_in.mus == ("step_v0:schema_in",) and r_in.mus_minimality_verified
+        assert r_out.status == "UNSAT" and r_out.mus == ("step_v0:schema_out",) and r_out.mus_minimality_verified
+
+
+def test_v12_v3_auflia_finite_range_guards_and_empty_universes() -> None:
+    """v1.2 Residual #5: V3 (AUFLIA) encodes finite integer guards on forall p/l/f, HasIn/HasOut,
+    InCat, Eff, and handles degenerate empty universes |P|=m_L=|F|=0 cleanly across all 3 variants."""
+    sch_empty = SchemaSpec(sig="empty_sig")
+    primary = ToolContract(
+        name="p0",
+        in_schema=sch_empty,
+        out_schema=sch_empty,
+        clearance=frozenset(),
+        permissions=frozenset(),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    cand = ToolContract(
+        name="c0",
+        in_schema=sch_empty,
+        out_schema=sch_empty,
+        clearance=frozenset(),
+        permissions=frozenset(),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    inst_empty_univ = RecoveryInstance(
+        plan=PlanDAG(steps=("v0",)),
+        primary_map={"v0": primary},
+        catalog=(cand,),
+        budget=BudgetSpec(step_budget={"v0": 1}, global_budget=(1,)),
+        policy=PolicySpec(allow_sub={"v0": True}, clr_max={"v0": frozenset()}),
+        perm_universe=(),
+        label_universe=(),
+        field_universe=(),
+    )
+    bw = compute_bitwidths(inst_empty_univ)
+    assert bw.w_perm == 1 and bw.w_label == 1 and bw.w_field == 1 and bw.w_eff == W_EFF == 3
+
+    for cm in ("A", "B"):
+        assert bruteforce_solve_ssr(inst_empty_univ, "v0", mode=cm, schema_mode="sub").status == "SAT"  # type: ignore[arg-type]
+        for var in ALL_VARIANTS:
+            res = solve_ssr(inst_empty_univ, "v0", variant=var, mode=cm, schema_mode="sub")  # type: ignore[arg-type]
+            assert res.status == "SAT" and res.witness == {"v0": "c0"} and res.witness_verified
+
+    # Verify V3 SMT2 contains explicit InCat, Eff, HasInField, HasOutField, and finite range guards
+    enc_q = _build_encoded_pbr(inst_empty_univ, ("v0",), variant="QUANT", mode="B", schema_mode="sub")
+    smt_text = enc_q.solver.sexpr()
+    for sym in ("InCat", "Eff", "HasInField", "HasOutField", "HasPerm", "HasClr", "HasClrMax"):
+        assert sym in smt_text, f"Expected symbol '{sym}' in V3 AUFLIA encoding"
+
+
+def test_v12_v3_auflia_out_of_range_predicates_cannot_falsify_sat() -> None:
+    """v1.2 Residual #5 / Prop. 1: Adversarial out-of-range interpretations (p<0, p>=|P|, l<0, f>=|F|)
+    cannot falsify a SAT V3 (AUFLIA) instance because all quantifiers carry finite range guards."""
+    sch = _simple_schema("s1", req=("uid",), num_doms={"amount": (10, 50)})
+    inst = _mk_single_step_instance(sch, sch, sch, sch, ("uid", "amount"))
+    enc = _build_encoded_pbr(inst, ("v0",), variant="QUANT", mode="B", schema_mode="sub")
+
+    I = z3.IntSort(ctx=enc.ctx)
+    B = z3.BoolSort(ctx=enc.ctx)
+    has_perm = z3.Function("HasPerm", I, I, B)
+    has_clr = z3.Function("HasClr", I, I, B)
+    has_clrmax = z3.Function("HasClrMax", I, I, B)
+    has_in = z3.Function("HasInField", I, I, B)
+    has_out = z3.Function("HasOutField", I, I, B)
+    ty_in = z3.Function("InFieldType", I, I, I)
+
+    # Inject adversarial out-of-range predicate values on cand=0 and primary=1
+    n_p = len(inst.perm_universe)
+    n_l = len(inst.label_universe)
+    n_f = 2
+    enc.solver.add(has_perm(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(-1, ctx=enc.ctx)) == z3.BoolVal(True, ctx=enc.ctx))
+    enc.solver.add(has_perm(z3.IntVal(1, ctx=enc.ctx), z3.IntVal(-1, ctx=enc.ctx)) == z3.BoolVal(False, ctx=enc.ctx))
+    enc.solver.add(has_perm(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(n_p, ctx=enc.ctx)) == z3.BoolVal(True, ctx=enc.ctx))
+    enc.solver.add(has_perm(z3.IntVal(1, ctx=enc.ctx), z3.IntVal(n_p, ctx=enc.ctx)) == z3.BoolVal(False, ctx=enc.ctx))
+    enc.solver.add(has_clr(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(n_l + 5, ctx=enc.ctx)) == z3.BoolVal(True, ctx=enc.ctx))
+    enc.solver.add(has_clrmax(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(n_l + 5, ctx=enc.ctx)) == z3.BoolVal(False, ctx=enc.ctx))
+    enc.solver.add(has_in(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(n_f + 3, ctx=enc.ctx)) == z3.BoolVal(True, ctx=enc.ctx))
+    enc.solver.add(has_in(z3.IntVal(1, ctx=enc.ctx), z3.IntVal(n_f + 3, ctx=enc.ctx)) == z3.BoolVal(False, ctx=enc.ctx))
+    enc.solver.add(has_out(z3.IntVal(1, ctx=enc.ctx), z3.IntVal(-2, ctx=enc.ctx)) == z3.BoolVal(True, ctx=enc.ctx))
+    enc.solver.add(has_out(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(-2, ctx=enc.ctx)) == z3.BoolVal(False, ctx=enc.ctx))
+    enc.solver.add(ty_in(z3.IntVal(0, ctx=enc.ctx), z3.IntVal(99, ctx=enc.ctx)) == z3.IntVal(999, ctx=enc.ctx))
+
+    all_lits = [enc.track_lits[k] for k in sorted(enc.track_lits.keys())]
+    assert enc.solver.check(*all_lits) == z3.sat
+
+
+def test_v12_empty_fault_set_and_empty_catalog_boundary() -> None:
+    """v1.2 Residual #5 / §3.1 & §4.3: global:empty_catalog is asserted ONLY when F != empty and R == empty.
+    When F == empty and R == empty, PBR is SAT iff DAG(G) holds."""
+    sch = _simple_schema("s")
+    primary = ToolContract(
+        name="p0",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    inst_dag_empty_cat = RecoveryInstance(
+        plan=PlanDAG(steps=("v0",)),
+        primary_map={"v0": primary},
+        catalog=(),
+        budget=BudgetSpec(step_budget={"v0": 1}, global_budget=(0,)),
+        policy=PolicySpec(allow_sub={"v0": True}),
+        field_universe=("x",),
+    )
+    inst_cyclic_empty_cat = RecoveryInstance(
+        plan=PlanDAG(steps=("v0", "v1"), edges=(("v0", "v1"), ("v1", "v0"))),
+        primary_map={"v0": primary, "v1": primary},
+        catalog=(),
+        budget=BudgetSpec(step_budget={"v0": 1, "v1": 1}, global_budget=(0,)),
+        policy=PolicySpec(allow_sub={"v0": True, "v1": True}),
+        field_universe=("x",),
+    )
+
+    assert bruteforce_solve_pbr(inst_dag_empty_cat, ()).status == "SAT"
+    assert bruteforce_solve_pbr(inst_cyclic_empty_cat, ()).status == "UNSAT"
+    assert bruteforce_solve_pbr(inst_dag_empty_cat, ("v0",)).status == "UNSAT"
+
+    for var in ALL_VARIANTS:
+        # F == empty, R == empty, DAG == True => SAT, no global:empty_catalog lit
+        enc_empty_f = _build_encoded_pbr(inst_dag_empty_cat, (), variant=var)
+        assert "global:empty_catalog" not in enc_empty_f.track_lits
+        r_sat = solve_pbr(inst_dag_empty_cat, (), variant=var)
+        assert r_sat.status == "SAT" and r_sat.witness == {} and r_sat.witness_verified is True
+
+        # F == empty, R == empty, DAG == False => UNSAT on dag_acyclic only
+        r_cyc = solve_pbr(inst_cyclic_empty_cat, (), variant=var, verify_mus=True)
+        assert r_cyc.status == "UNSAT" and r_cyc.mus == ("global:dag_acyclic",)
+        assert r_cyc.mus_status == "MUS-verified" and r_cyc.mus_minimality_verified is True
+
+        # F != empty, R == empty, DAG == True => UNSAT on global:empty_catalog
+        r_cat = solve_pbr(inst_dag_empty_cat, ("v0",), variant=var, verify_mus=True)
+        assert r_cat.status == "UNSAT" and r_cat.mus == ("global:empty_catalog",)
+        assert r_cat.mus_status == "MUS-verified" and r_cat.mus_minimality_verified is True
+
+
+@pytest.mark.parametrize(
+    "drifted_effect,drifted_ro,drifted_idem",
+    [
+        (EffectType.FINANCIAL, False, True),
+        (EffectType.NON_IDEMPOTENT_WRITE, False, True),
+        (EffectType.EXTERNAL_NOTIFY, False, True),
+        (EffectType.IDEMPOTENT_WRITE, True, False),
+        (EffectType.FINANCIAL, True, False),
+    ],
+)
+def test_v12_eff_drift_detected_by_all_solvers(
+    drifted_effect: EffectType, drifted_ro: bool, drifted_idem: bool
+) -> None:
+    """v1.2 Residual #6: C-IdemRO linked with eff(c) (W_eff=3) detects eff/ro/idem config drift."""
+    sch = _simple_schema("s")
+    primary = ToolContract(
+        name="p0",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    drifted = ToolContract(
+        name="c_drifted",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=drifted_effect,
+        idempotent=drifted_idem,
+        read_only=drifted_ro,
+    )
+    assert not drifted.is_effect_consistent()
+    assert not drifted.satisfies_idem_ro()
+
+    inst = RecoveryInstance(
+        plan=PlanDAG(steps=("v0",)),
+        primary_map={"v0": primary},
+        catalog=(drifted,),
+        budget=BudgetSpec(step_budget={"v0": 1}, global_budget=(2,)),
+        policy=PolicySpec(allow_sub={"v0": True}, clr_max={"v0": frozenset({"PUBLIC"})}),
+        field_universe=("x",),
+    )
+    assert compute_bitwidths(inst).w_eff == 3
+    assert bruteforce_solve_ssr(inst, "v0").status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst, "v0", variant=var, verify_mus=True)
+        assert res.status == "UNSAT", f"{var} failed to reject drifted ({drifted_effect}, ro={drifted_ro}, idem={drifted_idem})"
+        assert res.mus == ("step_v0:idem_ro",)
+        assert res.mus_status == "MUS-verified"
+        assert res.mus_minimality_verified is True
+
+
+def test_v12_eff_linkage_accepts_valid_and_filters_drifted_in_mixed_catalog() -> None:
+    """v1.2 Residual #6: Mixed catalog rejects drifted FINANCIAL tool and selects valid IDEMPOTENT_WRITE."""
+    sch = _simple_schema("s")
+    primary = ToolContract(
+        name="p0",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    c_drifted_cheap = ToolContract(
+        name="c_fin_drifted",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.FINANCIAL,
+        idempotent=True,  # drifted!
+        read_only=False,
+        cost=(1,),
+    )
+    c_valid_iw = ToolContract(
+        name="c_valid_iw",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.IDEMPOTENT_WRITE,
+        idempotent=True,
+        read_only=False,
+        cost=(2,),
+    )
+    inst = RecoveryInstance(
+        plan=PlanDAG(steps=("v0",)),
+        primary_map={"v0": primary},
+        catalog=(c_drifted_cheap, c_valid_iw),
+        budget=BudgetSpec(step_budget={"v0": 1}, global_budget=(2,)),
+        policy=PolicySpec(allow_sub={"v0": True}, clr_max={"v0": frozenset({"PUBLIC"})}),
+        field_universe=("x",),
+    )
+    assert bruteforce_solve_ssr(inst, "v0").witness == {"v0": "c_valid_iw"}
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst, "v0", variant=var)
+        assert res.status == "SAT"
+        assert res.witness == {"v0": "c_valid_iw"}
+        assert res.witness_verified is True
+        assert res.bitwidths is not None and res.bitwidths.w_eff == 3
+
+
+def test_v12_mus_verifier_default_timeout_30000ms_and_nonminimal_failed_status() -> None:
+    """v1.2 Residual #7: verify_mus_minimality(_status) defaults to 30,000 ms and separates
+    MUS-verified from MUS-failed on non-minimal supersets."""
+    assert inspect.signature(verify_mus_minimality).parameters["timeout_ms"].default == 30_000
+    assert inspect.signature(verify_mus_minimality_status).parameters["timeout_ms"].default == 30_000
+
+    inst, fsteps, _, _ = build_real_anchors()["neg_perm"]
+    for var in ALL_VARIANTS:
+        res = solve_ssr(inst, fsteps[0], variant=var, verify_mus=True)
+        assert res.status == "UNSAT"
+        assert res.mus == ("step_s_quote:perm",)
+        assert res.mus_status == "MUS-verified"
+        assert res.mus_minimality_verified is True
+        assert verify_mus_minimality_status(inst, fsteps, res.mus, variant=var) == "MUS-verified"
+
+        # Adding a redundant constraint yields a non-minimal superset => MUS-failed
+        non_minimal = ("step_s_quote:perm", "step_s_quote:clr")
+        assert verify_mus_minimality_status(inst, fsteps, non_minimal, variant=var) == "MUS-failed"
+        assert verify_mus_minimality(inst, fsteps, non_minimal, variant=var) is False
+
+
+def test_v12_mus_timeout_classification_distinguishes_timeout_approx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v1.2 Residual #7: Timeout (z3.unknown) during AC3 verification or Deletion MUS extraction
+    classifies output as MUS-timeout-approx rather than mislabeling as MUS-failed/False."""
+    inst, fsteps, _, _ = build_real_anchors()["neg_perm"]
+
+    # 1. Verifier hits z3.unknown => verify_mus_minimality_status returns MUS-timeout-approx
+    orig_check = z3.Solver.check
+
+    def unknown_on_subset(self: z3.Solver, *assumptions: object) -> z3.CheckSatResult:
+        if len(assumptions) == 0:
+            return z3.unknown
+        return orig_check(self, *assumptions)
+
+    monkeypatch.setattr(z3.Solver, "check", unknown_on_subset)
+    assert verify_mus_minimality_status(inst, fsteps, ("step_s_quote:perm",), variant="BV") == "MUS-timeout-approx"
+    monkeypatch.undo()
+
+    # 2. solve_pbr(..., verify_mus=True) propagates MUS-timeout-approx with mus_minimality_verified=None
+    monkeypatch.setattr(
+        "decidability.encoding.verify_mus_minimality_status",
+        lambda *a, **kw: "MUS-timeout-approx",
+    )
+    res_v_to = solve_ssr(inst, fsteps[0], variant="BV", verify_mus=True)
+    assert res_v_to.status == "UNSAT"
+    assert res_v_to.mus_status == "MUS-timeout-approx"
+    assert res_v_to.mus_minimality_verified is None
+    monkeypatch.undo()
+
+    # 3. Deletion extraction hits z3.unknown => conservatively retains labels & marks MUS-timeout-approx
+    call_count = {"n": 0}
+
+    def unknown_during_deletion(self: z3.Solver, *assumptions: object) -> z3.CheckSatResult:
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return orig_check(self, *assumptions)
+        return z3.unknown
+
+    monkeypatch.setattr(z3.Solver, "check", unknown_during_deletion)
+    res_del_to = solve_ssr(inst, fsteps[0], variant="BV", compute_mus=True, verify_mus=False)
+    assert res_del_to.status == "UNSAT"
+    assert res_del_to.mus_status == "MUS-timeout-approx"
+    assert "step_s_quote:perm" in res_del_to.mus
+
+
+def test_v12_wfrk_eff_drift_rejected_across_all_variants() -> None:
+    """v1.2 Residual #6: WFR-k (bounded BV/INT and native QUANT) rejects eff/idem drift in catalog."""
+    sch = _simple_schema("s")
+    mk_p = lambda nm: ToolContract(
+        name=nm,
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.READ_ONLY,
+        idempotent=True,
+        read_only=True,
+    )
+    c_drifted = ToolContract(
+        name="c_fin_bad",
+        in_schema=sch,
+        out_schema=sch,
+        clearance=frozenset({"PUBLIC"}),
+        permissions=frozenset({"NETWORK"}),
+        effect=EffectType.FINANCIAL,
+        idempotent=True,  # drifted!
+        read_only=False,
+    )
+    inst = RecoveryInstance(
+        plan=PlanDAG(steps=("v0", "v1"), edges=(("v0", "v1"),)),
+        primary_map={"v0": mk_p("p0"), "v1": mk_p("p1")},
+        catalog=(c_drifted,),
+        budget=BudgetSpec(step_budget={"v0": 1, "v1": 1}, global_budget=(5,)),
+        policy=PolicySpec(allow_sub={"v0": True, "v1": True}, clr_max={"v0": frozenset({"PUBLIC"}), "v1": frozenset({"PUBLIC"})}),
+        field_universe=("x",),
+    )
+    assert bruteforce_solve_wfrk(inst, k=2).status == "UNSAT"
+    for var in ALL_VARIANTS:
+        res = solve_wfrk(inst, k=2, variant=var, verify_mus=True)
+        assert res.status == "UNSAT"
+        assert res.counterexample_faults is not None and len(res.counterexample_faults) == 1
+        assert res.mus_status == "MUS-verified" and res.mus_minimality_verified is True
+        assert any(lb.endswith(":idem_ro") for lb in res.mus)

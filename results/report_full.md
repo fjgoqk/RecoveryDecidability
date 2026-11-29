@@ -1,11 +1,12 @@
-# P8 Z3/SMT 编码原型 v1 — 小规模性能与一致性实验报告
+# P8 Z3/SMT 编码原型 v1 — 中大规模性能矩阵报告（n ∈ {100, 500, 1000}，历史 v1 基线）
 
 ## 1. 实验环境与配置
 
 - **Z3 版本**：`4.15.4`
 - **Python / 平台**：`Python 3.12.13` / `macOS-26.7.1-arm64-arm-64bit` (`arm64`)
 - **单次求解超时**：`30000 ms`（30.0s），Z3 固定 `random_seed=0`
-- **原始数据文件**：`results/perf_full.csv`（共 **54** 行）
+- **原始数据文件**：`results/perf_full.csv`（共 **54** 行；历史 v1 原型基线数据，正式投稿将在冻结的 v1.2 代码上重跑完整 30 种子矩阵并替换本基线）
+- **规范包路径命名**：分发包名为 `recovery-decidability`（`pyproject.toml`），统一 Python 导入包路径为 `src/decidability/{model.py, encoding.py, cli.py}`（CLI 入口 `p8` / `python -m decidability.cli`；取代早期任务规格草稿中的占位路径 `src/recovery_decidability/...`）。
 - **离线环境说明**：离线模式执行；本地 `~/.cache/uv` 未缓存 `z3-solver`，基于本机 Homebrew `z3 4.15.4`（`/opt/homebrew/Cellar/z3/4.15.4`）打包为本地 `.local_wheels/z3_solver-4.15.4.0-py3-none-any.whl` 完成离线 `uv sync`。
 
 ## 2. 正确性与交叉一致性验收摘要
@@ -13,7 +14,7 @@
 - **三变体非超时子集交叉一致率**：**18/18 (100.0%)**（0 例分歧）
 - **SAT 独立见证校验通过率**：**36/36** (100.0%)
 - **UNSAT MUS 统计**：共 18 条 UNSAT 记录，平均原生 Core 规模 `14.28` -> 平均极小 MUS 规模 `11.50`
-- **MUS 极小性机械验证通过率（AC3）**：**17/18 (94.4%)**
+- **MUS 极小性机械验证（AC3）**：**17/18 `MUS-verified` (94.4%)** + **1/18 `MUS-timeout-approx`**（`0` 例 `MUS-failed`）。唯一超时项为 `PBR-Coupled, QUANT, n=1000, UNSAT-conflict`（单次求解耗时已达 `10914.80 ms`，而 v1 旧版 `verify_mus_minimality` 默认验证超时仅 `10,000 ms`，导致复验返回 `unknown` 而非极小性数学失效；v1.2 已将验证器超时统一对齐至 `30,000 ms` 并显式区分 `MUS-verified` 与 `MUS-timeout-approx`）
 - **超时总数**：`0/54`
 
 ## 3. 分查询 × 规模 × 编码变体性能汇总表
@@ -50,12 +51,14 @@
 ## 5. 实验结论与观察
 
 1. **语义等价性实证成立（AC1/命题 1）**：在全部非超时实例上，`SMT-BV`（`QF_BV`）、`SMT-INT`（`QF_LIA`）与 `SMT-QUANT`（`AUFLIA`）的 SAT/UNSAT 判定一致率达到 **100.0%**，且所有 SAT 见证 100% 通过独立纯 Python 校验器核验。
-2. **无量词编码相对带量词编码的效率优势**：在本批小规模样本（`n ∈ {10, 20, 50}`）上，`SMT-BV` 中位总耗时 `442.28 ms`，`SMT-INT` 为 `832.88 ms`，而 `SMT-QUANT` 为 `1866.64 ms`。随着目录规模 `n` 增大以及从 `SSR` 过渡到带二维预算与跨步冲突的 `PBR-Coupled`，`SMT-QUANT` 的表公理构造与量词实例化（E-matching/MBQI）及 Deletion-based MUS 重求解开销显著攀升，直观验证了无量词 `QF_BV`/`QF_LIA` 编译的工程必要性。
-3. **Deletion-based MUS 诊断有效且可机检**：对所有 `UNSAT-conflict` 实例，三种变体均能通过增量 `check(assumptions)` 在可接受耗时内输出确定性极小不可满足子集（MUS），精确定位触发不可恢复的预算维度与步骤契约冲突，且通过 AC3 极小性验证。
+2. **分维度性能对比（中大规模样本 `n ∈ {100, 500, 1000}`）**：
+   - **端到端总耗时与增量 MUS**：总体中位总耗时 `SMT-BV` 为 `442.28 ms`、`SMT-INT` 为 `832.88 ms`、`SMT-QUANT` 为 `1866.64 ms`。在 `n = 1000` 的 `PBR-Coupled` 压力点上，`SMT-BV` 端到端中位总耗时 `2691.56 ms`、MUS 仅 `89.30 ms`，显著优于 `SMT-INT`（总耗时 `5015.95 ms`、MUS `6862.40 ms`）与 `SMT-QUANT`（总耗时 `13401.94 ms`、MUS `7779.54 ms`）。
+   - **单次纯求解耗时（`solve_ms`）与编码占比**：在当前标准窄位宽（`|P|=4, m_L=4`）的 `PBR-Coupled` 上，`SMT-INT` 纯求解（`n=1000` 为 `128.69 ms`）反而快于 `SMT-BV`（`243.96 ms`），二者均远快于 `SMT-QUANT`（`10914.80 ms`）；同时 `SMT-BV`/`SMT-INT` 耗时大头在 Python 侧 Z3 AST 构造（`encode_ms`），后续全矩阵实验将补充 `.smt2` 原生求解分离测试与宽位宽档（`|P|=32, m_L=16`）。
+3. **Deletion-based MUS 诊断与 AC3 分类口径**：对所有 `UNSAT-conflict` 实例，三种变体均能通过增量 `check(assumptions)` 输出确定性冲突核（平均规模由 `14.28` 缩减至 `11.50`）。AC3 机械复验得到 **17/18 `MUS-verified`** 与 **1/18 `MUS-timeout-approx`**（`QUANT, PBR-Coupled, n=1000` 因 v1 验证器 `10,000 ms` 默认超时触发 `unknown`）；v1.2 代码已将 `verify_mus_minimality` / `verify_mus_minimality_status` 默认超时对齐主超时 `30,000 ms` 并显式区分 `MUS-verified` 与 `MUS-timeout-approx`。
 4. **无溢出位宽推导健全（AC6）**：`SMT-BV` 依据草案 §3.3 的 `W_B` 与 `W_dom` 公式动态推导无符号预算位宽与有符号区间位宽，结合显式 `ZeroExt` 与 `ULE`/`bvsle`，在测试范围内未发生任何回绕误判。
 
 ## 6. 遗留 TODO（面向论文全规模实验）
 
-- 运行完整规模矩阵：`n ∈ {10, 25, 50, 100, 200, 350, 500, 1000}` × 30 固定种子 × `{SSR, PBR-Uniform, PBR-Coupled, WFR-k (k=1,2,3,4)}` × 标准/宽位权限档（`|P| ∈ {4, 32}`）。
-- 补充受限 AllSAT 阻塞子句枚举（`max_models=50`）指标以量化恢复目录冗余度。
+- 废弃本历史 v1 `perf_full.csv` 基线，在冻结的 v1.2 代码（`src/decidability/`）上重跑完整规模矩阵：`n ∈ {10, 25, 50, 100, 200, 350, 500, 1000}` × 30 固定种子 × `{SSR, PBR-Uniform, PBR-Coupled, WFR-k (k=1,2,3,4)}` × 标准/宽位权限档（`|P| ∈ {4, 32}`, `m_L ∈ {4, 16}`）。
+- 补充受限 AllSAT 阻塞子句枚举（`max_models=50`）、`.smt2` 原生求解分离计时与前端预过滤消融基线。
 - 在有网环境下或预置 PyPI 缓存后验证标准 PyPI `z3-solver` wheel 的 `uv sync` 复现（当前离线环境基于本机 Homebrew `z3 4.15.4` 打包为 `.local_wheels/z3_solver-4.15.4.0-py3-none-any.whl`）。

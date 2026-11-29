@@ -26,7 +26,7 @@ FIELD_TYPES_DOMAIN: tuple[str, ...] = ("num", "str", "bool", "enum")
 
 
 class EffectType(str, Enum):
-    """Side-effect classification for tool contracts (Draft Def. 2)."""
+    """Side-effect classification for tool contracts (Draft v1.2 Def. 2)."""
 
     READ_ONLY = "READ_ONLY"
     IDEMPOTENT_WRITE = "IDEMPOTENT_WRITE"
@@ -35,9 +35,19 @@ class EffectType(str, Enum):
     FINANCIAL = "FINANCIAL"
 
 
+# Canonical 5-value enum codes for SMT encoding (Draft v1.2 §3.1 & §3.3, W_eff = 3).
+EFFECT_TO_INT: dict[EffectType, int] = {
+    EffectType.READ_ONLY: 0,
+    EffectType.IDEMPOTENT_WRITE: 1,
+    EffectType.NON_IDEMPOTENT_WRITE: 2,
+    EffectType.EXTERNAL_NOTIFY: 3,
+    EffectType.FINANCIAL: 4,
+}
+
+
 @dataclass(frozen=True)
 class SchemaSpec:
-    """Normalized tool input/output schema (Draft v1.1 Def. 1).
+    """Normalized tool input/output schema (Draft v1.2 Def. 1).
 
     Models tau = (sig, F_tau, F_tau^req, ty_tau, dom_tau) under open-record
     structural subtyping (width + depth, Pierce 2002) with scaled signed
@@ -66,14 +76,17 @@ class SchemaSpec:
                     raise ValueError(f"Invalid numeric domain [{lo}, {hi}] for field '{f_name}'")
 
     def is_subtype_of(self, other: SchemaSpec) -> bool:
-        """Open-record structural subtyping: self <=_sub other (Draft v1.1 Def. 1).
+        """Open-record structural subtyping: self <=_sub other (Draft v1.2 Def. 1).
 
         Holds iff:
         1. Declared field coverage (width subtyping): F_other <= F_self
         2. Required field coverage: F_other^req <= F_self^req
-        3. Depth base-type equality: forall f in F_other, ty_self(f) == ty_other(f)
-        4. Depth numeric interval inclusion: forall f in F_other with num type,
+        3. Depth base-type equality on common declared fields F_self & F_other:
+           forall f in F_self & F_other, ty_self(f) == ty_other(f)
+        4. Depth numeric interval inclusion on common declared num fields:
+           forall f in F_self & F_other with ty_self(f) == ty_other(f) == num,
            [l_self(f), u_self(f)] <= [l_other(f), u_other(f)]
+        Never accesses field_types or num_domains on undeclared fields.
         """
         # 1. Declared field coverage (width subtyping): F_other <= F_self
         if not other.fields.issubset(self.fields):
@@ -81,11 +94,13 @@ class SchemaSpec:
         # 2. Required field coverage: F_other^req <= F_self^req
         if not other.required_fields.issubset(self.required_fields):
             return False
-        # 3 & 4. Depth base-type equality & numeric interval inclusion over F_other
-        for f_name in other.fields:
-            if self.field_types[f_name] != other.field_types[f_name]:
+        # 3 & 4. Depth base-type equality & numeric interval inclusion over F_self & F_other
+        for f_name in self.fields & other.fields:
+            ty_self = self.field_types[f_name]
+            ty_other = other.field_types[f_name]
+            if ty_self != ty_other:
                 return False
-            if other.field_types[f_name] == "num":
+            if ty_self == "num" and ty_other == "num":
                 l1, u1 = self.num_domains[f_name]
                 l2, u2 = other.num_domains[f_name]
                 if not (l2 <= l1 and u1 <= u2):
@@ -116,7 +131,13 @@ class SchemaSpec:
 
 @dataclass(frozen=True)
 class ToolContract:
-    """Structured tool contract K(c) (Draft Def. 2)."""
+    """Structured tool contract K(c) (Draft v1.2 Def. 2).
+
+    Note: Consistent with C-Iso defensive checking (Draft v1.2 Def. 4),
+    construction permits drifted (eff, ro, idem) declarations so that
+    static verification and SMT solvers can directly detect and reject
+    configuration drift via Phi_idem_ro(c').
+    """
 
     name: str
     in_schema: SchemaSpec
@@ -131,20 +152,25 @@ class ToolContract:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("Tool name must be non-empty")
+        if not self.cost or any(c < 1 for c in self.cost):
+            raise ValueError(f"Tool {self.name} cost must be non-empty positive integers: {self.cost}")
+
+    def is_effect_consistent(self) -> bool:
+        """Check Draft v1.2 Def. 2 well-formedness axiom for (ro, idem, eff)."""
         if self.read_only and self.effect != EffectType.READ_ONLY:
-            raise ValueError(
-                f"Contract axiom violated for {self.name}: read_only=True requires effect=READ_ONLY"
-            )
+            return False
         if self.idempotent and self.effect not in (
             EffectType.READ_ONLY,
             EffectType.IDEMPOTENT_WRITE,
         ):
-            raise ValueError(
-                f"Contract axiom violated for {self.name}: idempotent=True requires "
-                f"effect in {{READ_ONLY, IDEMPOTENT_WRITE}}"
-            )
-        if not self.cost or any(c < 1 for c in self.cost):
-            raise ValueError(f"Tool {self.name} cost must be non-empty positive integers: {self.cost}")
+            return False
+        return True
+
+    def satisfies_idem_ro(self) -> bool:
+        """Evaluate Phi_idem_ro(c) with explicit eff(c) linkage (Draft v1.2 Def. 4)."""
+        return (self.read_only and self.effect == EffectType.READ_ONLY) or (
+            self.idempotent and self.effect in (EffectType.READ_ONLY, EffectType.IDEMPOTENT_WRITE)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -402,7 +428,7 @@ class RecoveryInstance:
         mode: Literal["A", "B"] | None = None,
         schema_mode: Literal["sig", "sub"] | None = None,
     ) -> dict[str, bool]:
-        """Evaluate every single-step contract clause Phi_step(v, c') (Draft Def. 4)."""
+        """Evaluate every single-step contract clause Phi_step(v, c') (Draft v1.2 Def. 4)."""
         t_v = self.primary_map[step]
         in_ok, out_ok = self.check_schema_compat(t_v, cand, schema_mode=schema_mode)
         return {
@@ -411,7 +437,7 @@ class RecoveryInstance:
             "schema_out": out_ok,
             "perm": cand.permissions.issubset(t_v.permissions),
             "clr": self.check_clearance(step, cand, mode=mode),
-            "idem_ro": cand.read_only or cand.idempotent,
+            "idem_ro": cand.satisfies_idem_ro(),
         }
 
     def step_feasible(

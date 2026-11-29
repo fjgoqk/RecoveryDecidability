@@ -41,6 +41,7 @@ CSV_FIELDS: tuple[str, ...] = (
     "mus_size",
     "witness_verified",
     "mus_minimality_verified",
+    "mus_status",
     "bf_status",
     "conflicts",
     "decisions",
@@ -48,6 +49,7 @@ CSV_FIELDS: tuple[str, ...] = (
     "w_budget",
     "w_perm",
     "w_label",
+    "w_eff",
 )
 
 
@@ -127,12 +129,14 @@ def cmd_solve(args: argparse.Namespace) -> int:
         if res.status == "UNSAT":
             print(
                 f"  raw_core_size={len(res.raw_core)} mus_size={len(res.mus)} "
-                f"mus={list(res.mus)} minimality_verified={res.mus_minimality_verified}"
+                f"mus={list(res.mus)} mus_status={res.mus_status} "
+                f"minimality_verified={res.mus_minimality_verified}"
             )
         if res.bitwidths is not None:
             print(
                 f"  bitwidths: W_P={res.bitwidths.w_perm}, W_L={res.bitwidths.w_label}, "
-                f"W_F={res.bitwidths.w_field}, W_dom={res.bitwidths.w_dom}, W_B={res.bitwidths.w_budget}"
+                f"W_F={res.bitwidths.w_field}, W_eff={res.bitwidths.w_eff}, "
+                f"W_dom={res.bitwidths.w_dom}, W_B={res.bitwidths.w_budget}"
             )
         print(f"  stats={res.stats} z3={res.z3_version}")
     return 0
@@ -170,7 +174,9 @@ def generate_markdown_report(
     sat_verified = [r for r in sat_rows if r["witness_verified"] is True]
     unsat_rows = [r for r in rows if r["status"] == "UNSAT"]
     mus_checked = [r for r in unsat_rows if r["mus_minimality_verified"] is not None]
-    mus_verified = [r for r in mus_checked if r["mus_minimality_verified"] is True]
+    mus_verified = [r for r in unsat_rows if r.get("mus_status") == "MUS-verified"]
+    mus_timeout_approx = [r for r in unsat_rows if r.get("mus_status") == "MUS-timeout-approx"]
+    mus_failed = [r for r in unsat_rows if r.get("mus_status") == "MUS-failed"]
     timeout_rows = [r for r in rows if r["timeout"]]
 
     # Group summary by (query, pbr_type, n, variant)
@@ -215,10 +221,15 @@ def generate_markdown_report(
             ),
         ]
     )
-    if mus_checked:
+    if unsat_rows:
         lines.append(
-            f"- **MUS 极小性机械验证通过率（AC3）**：**{len(mus_verified)}/{len(mus_checked)} "
-            f"({100.0 * len(mus_verified) / len(mus_checked):.1f}%)**"
+            f"- **MUS 状态分类（AC3）**：`MUS-verified={len(mus_verified)}/{len(unsat_rows)}`, "
+            f"`MUS-timeout-approx={len(mus_timeout_approx)}`, `MUS-failed={len(mus_failed)}`"
+            + (
+                f"（机械复验通过 {sum(1 for r in mus_checked if r['mus_minimality_verified'] is True)}/{len(mus_checked)}）"
+                if mus_checked
+                else ""
+            )
         )
     lines.append(f"- **超时总数**：`{len(timeout_rows)}/{len(rows)}`")
 
@@ -387,6 +398,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                                 "mus_size": len(res.mus),
                                 "witness_verified": res.witness_verified,
                                 "mus_minimality_verified": res.mus_minimality_verified,
+                                "mus_status": res.mus_status,
                                 "bf_status": bf_status,
                                 "conflicts": res.stats.get("conflicts", 0),
                                 "decisions": res.stats.get("decisions", 0),
@@ -394,6 +406,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                                 "w_budget": res.bitwidths.w_budget if res.bitwidths else 0,
                                 "w_perm": res.bitwidths.w_perm if res.bitwidths else 0,
                                 "w_label": res.bitwidths.w_label if res.bitwidths else 0,
+                                "w_eff": res.bitwidths.w_eff if res.bitwidths else 0,
                             }
                             rows.append(row)
 

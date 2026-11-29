@@ -1,9 +1,11 @@
 """Z3/SMT encodings (SMT-BV QF_BV, SMT-INT QF_LIA, SMT-QUANT AUFLIA) and Deletion-based MUS.
 
-Implements Draft v1.1 §1.2 & §3 (three semantically equivalent variants, bit-width
-derivation W_B, Mode A exact clearance & Mode B Denning lattice interval, open-record
-structural subtyping with declared-field coverage F_sup <= F_sub and signed integer
-intervals) and Draft §4.3 (two-level WFR-k counterexample & MUS).
+Implements Draft v1.2 §1.2, §1.3 & §3 (three semantically equivalent variants, bit-width
+derivation W_B / W_eff=3 / W_id, Mode A exact clearance & Mode B Denning lattice interval,
+open-record structural subtyping with declared-field coverage F_sup <= F_sub and undefined-field
+intersection guards, V3 AUFLIA finite-range guards, eff(c)-linked C-IdemRO, empty-catalog guard
+only when F != empty and R == empty) and Draft v1.2 §4.3 (two-level WFR-k counterexample &
+Deletion-based MUS distinguishing MUS-verified vs MUS-timeout-approx).
 Each solve runs in a fresh isolated z3.Context() for deterministic AC5 reproducibility
 and leak-free memory usage during large benchmark sweeps.
 """
@@ -17,18 +19,26 @@ from typing import Any, Literal, Sequence
 
 import z3
 
-from decidability.model import RecoveryInstance, SchemaSpec, ToolContract
+from decidability.model import EFFECT_TO_INT, RecoveryInstance, SchemaSpec, ToolContract
 
 VariantType = Literal["BV", "INT", "QUANT"]
 QueryType = Literal["SSR", "PBR", "WFRk"]
+MusStatusType = Literal[
+    "MUS-verified",
+    "MUS-timeout-approx",
+    "MUS-failed",
+    "MUS-unverified",
+    "N/A",
+]
 
 _TYPE_TO_INT: dict[str, int] = {"num": 1, "str": 2, "bool": 3, "enum": 4}
 _NUM_TYPE_ID = 1
+W_EFF = 3
 
 
 @dataclass(frozen=True)
 class BitWidthSpec:
-    """Derived overflow-free bit-widths for SMT-BV (Draft §3.3)."""
+    """Derived overflow-free bit-widths for SMT-BV (Draft v1.2 §3.3)."""
 
     w_perm: int
     w_label: int
@@ -37,6 +47,7 @@ class BitWidthSpec:
     w_dom: int
     w_budget: int
     w_cost_raw: int
+    w_eff: int = W_EFF
 
 
 @dataclass(frozen=True)
@@ -57,6 +68,7 @@ class SolveResult:
     timed_out: bool = False
     witness_verified: bool | None = None
     mus_minimality_verified: bool | None = None
+    mus_status: MusStatusType = "N/A"
     bitwidths: BitWidthSpec | None = None
     stats: dict[str, int] = field(default_factory=dict)
     z3_version: str = field(default_factory=z3.get_version_string)
@@ -81,11 +93,13 @@ class SolveResult:
             "timed_out": self.timed_out,
             "witness_verified": self.witness_verified,
             "mus_minimality_verified": self.mus_minimality_verified,
+            "mus_status": self.mus_status,
             "bitwidths": {
                 "w_perm": self.bitwidths.w_perm,
                 "w_label": self.bitwidths.w_label,
                 "w_field": self.bitwidths.w_field,
                 "w_id": self.bitwidths.w_id,
+                "w_eff": self.bitwidths.w_eff,
                 "w_dom": self.bitwidths.w_dom,
                 "w_budget": self.bitwidths.w_budget,
                 "w_cost_raw": self.bitwidths.w_cost_raw,
@@ -115,7 +129,7 @@ def _effective_field_universe(instance: RecoveryInstance) -> tuple[str, ...]:
 
 
 def compute_bitwidths(instance: RecoveryInstance) -> BitWidthSpec:
-    """Derive exact overflow-free bit-widths strictly following Draft v1.1 §3.3.
+    """Derive exact overflow-free bit-widths strictly following Draft v1.2 §3.3.
 
     Uses integer bit_length() instead of floating-point log2 to avoid precision loss
     on large 64-bit+ costs or numeric interval endpoints.
@@ -126,14 +140,22 @@ def compute_bitwidths(instance: RecoveryInstance) -> BitWidthSpec:
 
     all_tools: list[ToolContract] = list(instance.primary_map.values()) + list(instance.catalog)
     sigs = {t.in_schema.sig for t in all_tools} | {t.out_schema.sig for t in all_tools}
-    names = {t.name for t in all_tools}
-    w_id = max(32, (len(sigs) + len(names) + 1).bit_length())
+    types = set(_TYPE_TO_INT.keys())
+    for t in all_tools:
+        for fn in t.in_schema.fields:
+            types.add(t.in_schema.field_types[fn])
+        for fn in t.out_schema.fields:
+            types.add(t.out_schema.field_types[fn])
+    # Draft v1.2 §3.3: W_id = max(32, ceil(log2(|Sigma_sig| + |C| + |T| + 1)))
+    w_id = max(32, (len(sigs) + len(all_tools) + len(types) + 1).bit_length())
 
     m_dom = 0
     for t in all_tools:
         for schema in (t.in_schema, t.out_schema):
-            for lo, hi in schema.num_domains.values():
-                m_dom = max(m_dom, abs(lo), abs(hi))
+            for fn in schema.fields:
+                if schema.field_types[fn] == "num":
+                    lo, hi = schema.num_domains[fn]
+                    m_dom = max(m_dom, abs(lo), abs(hi))
     # Signed two's complement range [-2^(W-1), 2^(W-1)-1] holds [-m_dom, m_dom] iff W >= m_dom.bit_length() + 1
     w_dom = max(32, m_dom.bit_length() + 1)
 
@@ -160,6 +182,7 @@ def compute_bitwidths(instance: RecoveryInstance) -> BitWidthSpec:
         w_dom=w_dom,
         w_budget=w_budget,
         w_cost_raw=w_cost_raw,
+        w_eff=W_EFF,
     )
 
 
@@ -296,7 +319,8 @@ def _build_encoded_pbr(
     type_id = dict(_TYPE_TO_INT)
     for t in all_tools:
         for sch in (t.in_schema, t.out_schema):
-            for ty_name in sorted(sch.field_types.values()):
+            for fn in sorted(sch.fields):
+                ty_name = sch.field_types[fn]
                 if ty_name not in type_id:
                     type_id[ty_name] = len(type_id) + 1
 
@@ -391,11 +415,14 @@ def _build_encoded_pbr(
         ]
         cat_ro_bv = [z3.BitVecVal(1 if c.read_only else 0, 1, ctx=ctx) for c in catalog]
         cat_idem_bv = [z3.BitVecVal(1 if c.idempotent else 0, 1, ctx=ctx) for c in catalog]
+        cat_eff_bv = [z3.BitVecVal(EFFECT_TO_INT[c.effect], bw.w_eff, ctx=ctx) for c in catalog]
 
         zero_perm = z3.BitVecVal(0, bw.w_perm, ctx=ctx)
         zero_lbl = z3.BitVecVal(0, bw.w_label, ctx=ctx)
         zero_fld = z3.BitVecVal(0, bw.w_field, ctx=ctx)
         one_bv1 = z3.BitVecVal(1, 1, ctx=ctx)
+        zero_eff = z3.BitVecVal(0, bw.w_eff, ctx=ctx)
+        one_eff = z3.BitVecVal(1, bw.w_eff, ctx=ctx)
 
         def bv_schema_sub_cond(
             sub_s: SchemaSpec,
@@ -405,21 +432,23 @@ def _build_encoded_pbr(
             sup_fld_bv: z3.BitVecRef,
             sup_req_bv: z3.BitVecRef,
         ) -> z3.BoolRef:
-            # Draft v1.1 Def. 1 & §3.2: sub <=_sub sup
+            # Draft v1.2 Def. 1 & §3.2 Table 2: sub <=_sub sup
             # 1. Declared field coverage (width subtyping): F_sup <= F_sub
             # 2. Required field coverage: F_sup^req <= F_sub^req
             clauses: list[z3.BoolRef] = [
                 (sup_fld_bv & ~sub_fld_bv) == zero_fld,
                 (sup_req_bv & ~sub_req_bv) == zero_fld,
             ]
-            # 3 & 4. Depth base-type equality & signed interval inclusion over f in F_sup
-            for fn in sorted(sup_s.fields):
-                if fn not in sub_s.fields:
-                    continue
-                ty1 = type_id[sub_s.field_types[fn]]
-                ty2 = type_id[sup_s.field_types[fn]]
-                clauses.append(z3.BitVecVal(ty1, 8, ctx=ctx) == z3.BitVecVal(ty2, 8, ctx=ctx))
-                if sub_s.field_types[fn] == "num" and sup_s.field_types[fn] == "num":
+            # 3 & 4. Depth base-type equality & signed interval inclusion strictly on F_sub & F_sup
+            for fn in sorted(sub_s.fields & sup_s.fields):
+                ty_sub_name = sub_s.field_types[fn]
+                ty_sup_name = sup_s.field_types[fn]
+                ty1 = type_id[ty_sub_name]
+                ty2 = type_id[ty_sup_name]
+                clauses.append(
+                    z3.BitVecVal(ty1, bw.w_id, ctx=ctx) == z3.BitVecVal(ty2, bw.w_id, ctx=ctx)
+                )
+                if ty_sub_name == "num" and ty_sup_name == "num":
                     l1, u1 = sub_s.num_domains[fn]
                     l2, u2 = sup_s.num_domains[fn]
                     # Signed BitVec comparison (bvsle) at width w_dom
@@ -497,7 +526,15 @@ def _build_encoded_pbr(
                             ),
                         )
                     )
-                idem_list.append(z3.Implies(xvj, (cat_ro_bv[j] | cat_idem_bv[j]) == one_bv1))
+                idem_list.append(
+                    z3.Implies(
+                        xvj,
+                        z3.Or(
+                            z3.And(cat_ro_bv[j] == one_bv1, cat_eff_bv[j] == zero_eff),
+                            z3.And(cat_idem_bv[j] == one_bv1, z3.ULE(cat_eff_bv[j], one_eff)),
+                        ),
+                    )
+                )
 
             add_tracked(f"step_{v}:isolation", z3.And(iso_list))
             add_tracked(f"step_{v}:schema_in", z3.And(sin_list))
@@ -562,7 +599,7 @@ def _build_encoded_pbr(
             solver.add(z3.Sum(row) == 1)
 
         def int_schema_sub_cond(sub_s: SchemaSpec, sup_s: SchemaSpec) -> z3.BoolRef:
-            # Draft v1.1 Def. 1 & §3.2: sub <=_sub sup
+            # Draft v1.2 Def. 1 & §3.2 Table 2: sub <=_sub sup
             clauses: list[z3.BoolRef] = []
             for fn in effective_fields:
                 # 1. Declared field coverage: F_sup <= F_sub
@@ -573,14 +610,14 @@ def _build_encoded_pbr(
                 req_sub = 1 if fn in sub_s.required_fields else 0
                 req_sup = 1 if fn in sup_s.required_fields else 0
                 clauses.append(z3.IntVal(req_sup, ctx=ctx) <= z3.IntVal(req_sub, ctx=ctx))
-            # 3 & 4. Depth base-type equality & linear interval inclusion over f in F_sup
-            for fn in sorted(sup_s.fields):
-                if fn not in sub_s.fields:
-                    continue
-                ty1 = type_id[sub_s.field_types[fn]]
-                ty2 = type_id[sup_s.field_types[fn]]
+            # 3 & 4. Depth base-type equality & linear interval inclusion strictly on F_sub & F_sup
+            for fn in sorted(sub_s.fields & sup_s.fields):
+                ty_sub_name = sub_s.field_types[fn]
+                ty_sup_name = sup_s.field_types[fn]
+                ty1 = type_id[ty_sub_name]
+                ty2 = type_id[ty_sup_name]
                 clauses.append(z3.IntVal(ty1, ctx=ctx) == z3.IntVal(ty2, ctx=ctx))
-                if sub_s.field_types[fn] == "num" and sup_s.field_types[fn] == "num":
+                if ty_sub_name == "num" and ty_sup_name == "num":
                     l1, u1 = sub_s.num_domains[fn]
                     l2, u2 = sup_s.num_domains[fn]
                     clauses.append(z3.IntVal(l2, ctx=ctx) <= z3.IntVal(l1, ctx=ctx))
@@ -629,7 +666,9 @@ def _build_encoded_pbr(
                     <= z3.IntVal(1 if p in t_v.permissions else 0, ctx=ctx)
                     for p in instance.perm_universe
                 ]
-                perm_list.append(z3.Implies(xvj, z3.And(perm_clauses)))
+                perm_list.append(
+                    z3.Implies(xvj, z3.And(perm_clauses) if perm_clauses else z3.BoolVal(True, ctx=ctx))
+                )
 
                 if cm == "A":
                     clr_clauses = [
@@ -647,11 +686,21 @@ def _build_encoded_pbr(
                         )
                         for lb in instance.label_universe
                     ]
-                clr_list.append(z3.Implies(xvj, z3.And(clr_clauses)))
+                clr_list.append(
+                    z3.Implies(xvj, z3.And(clr_clauses) if clr_clauses else z3.BoolVal(True, ctx=ctx))
+                )
+                eff_val = z3.IntVal(EFFECT_TO_INT[c.effect], ctx=ctx)
                 idem_list.append(
                     z3.Implies(
                         xvj,
-                        z3.IntVal(1 if c.read_only else 0, ctx=ctx) + z3.IntVal(1 if c.idempotent else 0, ctx=ctx) >= 1,
+                        z3.Or(
+                            z3.And(z3.IntVal(1 if c.read_only else 0, ctx=ctx) == 1, eff_val == 0),
+                            z3.And(
+                                z3.IntVal(1 if c.idempotent else 0, ctx=ctx) == 1,
+                                eff_val >= 0,
+                                eff_val <= 1,
+                            ),
+                        ),
                     )
                 )
 
@@ -700,6 +749,7 @@ def _build_encoded_pbr(
     B = z3.BoolSort(ctx=ctx)
 
     assign_fn = z3.Function("Assign", I, I)
+    in_cat = z3.Function("InCat", I, B)
     name_fn = z3.Function("NameId", I, I)
     insig_fn = z3.Function("InSig", I, I)
     outsig_fn = z3.Function("OutSig", I, I)
@@ -708,6 +758,7 @@ def _build_encoded_pbr(
     has_clrmax = z3.Function("HasClrMax", I, I, B)
     is_ro = z3.Function("IsRO", I, B)
     is_idem = z3.Function("IsIdem", I, B)
+    eff_fn = z3.Function("Eff", I, I)
     cost_fns = [z3.Function(f"Cost_{r}", I, I) for r in range(instance.cost_dim)]
     conflict_fn = z3.Function("Conflict", I, I, B)
 
@@ -732,11 +783,13 @@ def _build_encoded_pbr(
 
     for c_idx, tool in enumerate(indexed_tools):
         ci = z3.IntVal(c_idx, ctx=ctx)
+        solver.add(in_cat(ci) == z3.BoolVal(c_idx < n, ctx=ctx))
         solver.add(name_fn(ci) == z3.IntVal(name_id[tool.name], ctx=ctx))
         solver.add(insig_fn(ci) == z3.IntVal(sig_id[tool.in_schema.sig], ctx=ctx))
         solver.add(outsig_fn(ci) == z3.IntVal(sig_id[tool.out_schema.sig], ctx=ctx))
         solver.add(is_ro(ci) == z3.BoolVal(tool.read_only, ctx=ctx))
         solver.add(is_idem(ci) == z3.BoolVal(tool.idempotent, ctx=ctx))
+        solver.add(eff_fn(ci) == z3.IntVal(EFFECT_TO_INT[tool.effect], ctx=ctx))
         for r in range(instance.cost_dim):
             solver.add(cost_fns[r](ci) == z3.IntVal(tool.cost[r], ctx=ctx))
         for p_i, p_name in enumerate(instance.perm_universe):
@@ -790,7 +843,7 @@ def _build_encoded_pbr(
 
         add_tracked(f"comp:provenance_{v}", z3.BoolVal(v in v_sub, ctx=ctx))
         add_tracked(f"step_{v}:step_budget", z3.IntVal(instance.budget.step_budget.get(v, 1), ctx=ctx) >= 1)
-        add_tracked(f"step_{v}:isolation", name_fn(av) != name_fn(pv))
+        add_tracked(f"step_{v}:isolation", z3.And(in_cat(av), name_fn(av) != name_fn(pv)))
 
         if sm == "sig":
             add_tracked(f"step_{v}:schema_in", insig_fn(av) == insig_fn(pv))
@@ -887,7 +940,13 @@ def _build_encoded_pbr(
                     ),
                 ),
             )
-        add_tracked(f"step_{v}:idem_ro", z3.Or(is_ro(av), is_idem(av)))
+        add_tracked(
+            f"step_{v}:idem_ro",
+            z3.Or(
+                z3.And(is_ro(av), eff_fn(av) == 0),
+                z3.And(is_idem(av), eff_fn(av) >= 0, eff_fn(av) <= 1),
+            ),
+        )
 
     for r in range(instance.cost_dim):
         terms = [cost_fns[r](assign_fn(z3.IntVal(vi, ctx=ctx))) for vi in range(len(f_steps))]
@@ -918,6 +977,8 @@ def _build_encoded_pbr(
 
 def _decode_witness(enc: _EncodedProblem, model: z3.ModelRef) -> dict[str, str]:
     witness: dict[str, str] = {}
+    if not enc.fault_steps:
+        return witness
     n = len(enc.catalog_names)
     if enc.variant == "BV":
         assert enc.bv_x is not None
@@ -946,15 +1007,23 @@ def _extract_mus_deletion(
     enc: _EncodedProblem,
     raw_core_labels: list[str],
     deadline: float,
-) -> tuple[tuple[str, ...], float]:
-    """Deterministic Deletion-based MUS extraction (Draft §4.3)."""
+) -> tuple[tuple[str, ...], float, bool]:
+    """Deterministic Deletion-based MUS extraction (Draft v1.2 §4.3).
+
+    Returns (mus_labels, mus_ms, extraction_timed_out). When a deletion probe hits
+    the deadline or Z3 returns unknown, the label is conservatively retained and
+    extraction_timed_out is marked True so callers classify the output as
+    MUS-timeout-approx rather than strictly minimal MUS-verified.
+    """
     t0 = time.perf_counter()
     work = sorted(set(raw_core_labels))
+    extraction_timed_out = False
     for label in list(work):
         if label not in work:
             continue
         rem_ms = int((deadline - time.perf_counter()) * 1000.0)
         if rem_ms <= 5:
+            extraction_timed_out = True
             break
         enc.solver.set("timeout", rem_ms)
         trial = [lb for lb in work if lb != label]
@@ -963,8 +1032,59 @@ def _extract_mus_deletion(
         if res == z3.unsat:
             sub_core = {enc.lit_to_label[str(c)] for c in enc.solver.unsat_core() if str(c) in enc.lit_to_label}
             work = sorted(lb for lb in trial if lb in sub_core) if sub_core else trial
+        elif res != z3.sat:
+            # Conservative retention on solver timeout/unknown (Draft v1.2 §4.3)
+            extraction_timed_out = True
     mus_ms = (time.perf_counter() - t0) * 1000.0
-    return tuple(work), mus_ms
+    return tuple(work), mus_ms, extraction_timed_out
+
+
+def verify_mus_minimality_status(
+    instance: RecoveryInstance,
+    fault_steps: Sequence[str],
+    mus: Sequence[str],
+    variant: VariantType = "BV",
+    mode: Literal["A", "B"] | None = None,
+    schema_mode: Literal["sig", "sub"] | None = None,
+    timeout_ms: int = 30_000,
+) -> Literal["MUS-verified", "MUS-timeout-approx", "MUS-failed"]:
+    """Mechanically verify AC3 and classify result (Draft v1.2 §4.2–4.3).
+
+    Default per-check timeout is aligned to 30,000 ms (matching primary solver timeout).
+    Returns:
+      - "MUS-verified": (1) H u MUS is UNSAT and (2) removing any single element is SAT.
+      - "MUS-timeout-approx": at least one verification check returned unknown (timeout).
+      - "MUS-failed": MUS is missing labels, SAT itself, or contains a provably redundant element.
+    """
+    per_check_ms = max(1, int(timeout_ms))
+    enc = _build_encoded_pbr(
+        instance, fault_steps, variant, mode=mode, schema_mode=schema_mode, timeout_ms=per_check_ms
+    )
+    enc.solver.set("timeout", per_check_ms)
+    if not mus:
+        r0 = enc.solver.check()
+        if r0 == z3.unsat:
+            return "MUS-verified"
+        if r0 == z3.unknown:
+            return "MUS-timeout-approx"
+        return "MUS-failed"
+    mus_lits = [enc.track_lits[lb] for lb in mus if lb in enc.track_lits]
+    if len(mus_lits) != len(mus):
+        return "MUS-failed"
+    r_full = enc.solver.check(*mus_lits)
+    if r_full == z3.unknown:
+        return "MUS-timeout-approx"
+    if r_full != z3.unsat:
+        return "MUS-failed"
+    for idx in range(len(mus_lits)):
+        enc.solver.set("timeout", per_check_ms)
+        subset = mus_lits[:idx] + mus_lits[idx + 1 :]
+        r_sub = enc.solver.check(*subset)
+        if r_sub == z3.unknown:
+            return "MUS-timeout-approx"
+        if r_sub != z3.sat:
+            return "MUS-failed"
+    return "MUS-verified"
 
 
 def verify_mus_minimality(
@@ -974,24 +1094,21 @@ def verify_mus_minimality(
     variant: VariantType = "BV",
     mode: Literal["A", "B"] | None = None,
     schema_mode: Literal["sig", "sub"] | None = None,
-    timeout_ms: int = 10_000,
+    timeout_ms: int = 30_000,
 ) -> bool:
-    """Mechanically verify AC3: (1) MUS is UNSAT; (2) removing any single element is SAT."""
-    enc = _build_encoded_pbr(
-        instance, fault_steps, variant, mode=mode, schema_mode=schema_mode, timeout_ms=timeout_ms
+    """Boolean wrapper around verify_mus_minimality_status (aligned 30,000 ms timeout)."""
+    return (
+        verify_mus_minimality_status(
+            instance,
+            fault_steps,
+            mus,
+            variant=variant,
+            mode=mode,
+            schema_mode=schema_mode,
+            timeout_ms=timeout_ms,
+        )
+        == "MUS-verified"
     )
-    if not mus:
-        return enc.solver.check() == z3.unsat
-    mus_lits = [enc.track_lits[lb] for lb in mus if lb in enc.track_lits]
-    if len(mus_lits) != len(mus):
-        return False
-    if enc.solver.check(*mus_lits) != z3.unsat:
-        return False
-    for idx in range(len(mus_lits)):
-        subset = mus_lits[:idx] + mus_lits[idx + 1 :]
-        if enc.solver.check(*subset) != z3.sat:
-            return False
-    return True
 
 
 def solve_pbr(
@@ -1042,6 +1159,7 @@ def solve_pbr(
             solve_ms=solve_ms,
             total_ms=total_ms,
             witness_verified=ok,
+            mus_status="N/A",
             bitwidths=enc.bitwidths,
             stats=stats,
         )
@@ -1052,12 +1170,15 @@ def solve_pbr(
         )
         mus: tuple[str, ...] = tuple(raw_core_labels)
         mus_ms = 0.0
+        extraction_timed_out = False
         if compute_mus and raw_core_labels:
-            mus, mus_ms = _extract_mus_deletion(enc, raw_core_labels, deadline)
+            mus, mus_ms, extraction_timed_out = _extract_mus_deletion(enc, raw_core_labels, deadline)
         total_ms = (time.perf_counter() - t_total0) * 1000.0
+
         mus_ok: bool | None = None
+        mus_status: MusStatusType
         if verify_mus:
-            mus_ok = verify_mus_minimality(
+            v_status = verify_mus_minimality_status(
                 instance,
                 fault_steps,
                 mus,
@@ -1066,6 +1187,24 @@ def solve_pbr(
                 schema_mode=schema_mode,
                 timeout_ms=timeout_ms,
             )
+            if v_status == "MUS-verified":
+                mus_status = "MUS-verified"
+                mus_ok = True
+            elif v_status == "MUS-timeout-approx":
+                mus_status = "MUS-timeout-approx"
+                mus_ok = None
+            elif extraction_timed_out:
+                # Deletion timed out and conservatively retained redundant label(s)
+                mus_status = "MUS-timeout-approx"
+                mus_ok = False
+            else:
+                mus_status = "MUS-failed"
+                mus_ok = False
+        elif compute_mus:
+            mus_status = "MUS-timeout-approx" if extraction_timed_out else "MUS-verified"
+        else:
+            mus_status = "MUS-unverified"
+
         return SolveResult(
             query=query_label,
             variant=variant,
@@ -1077,6 +1216,7 @@ def solve_pbr(
             mus_ms=mus_ms,
             total_ms=total_ms,
             mus_minimality_verified=mus_ok,
+            mus_status=mus_status,
             bitwidths=enc.bitwidths,
             stats=stats,
         )
@@ -1092,6 +1232,7 @@ def solve_pbr(
         solve_ms=solve_ms,
         total_ms=total_ms,
         timed_out=timed_out,
+        mus_status="N/A",
         bitwidths=enc.bitwidths,
         stats=stats,
     )
@@ -1292,6 +1433,7 @@ def _solve_wfrk_quant_native(
             mus_ms=mus_ms,
             total_ms=(time.perf_counter() - t0) * 1000.0,
             mus_minimality_verified=mus_res.mus_minimality_verified,
+            mus_status=mus_res.mus_status,
             bitwidths=bw,
             stats=stats,
         )
@@ -1347,6 +1489,7 @@ def solve_wfrk(
             variant=variant,
             status="SAT" if ok else "UNSAT",
             mus=() if ok else ("global:dag_acyclic",),
+            mus_status="N/A" if ok else "MUS-verified",
             total_ms=(time.perf_counter() - t0) * 1000.0,
             bitwidths=bw,
         )
@@ -1444,6 +1587,7 @@ def solve_wfrk(
                 mus_ms=mus_ms,
                 total_ms=(time.perf_counter() - t0) * 1000.0,
                 mus_minimality_verified=mus_res.mus_minimality_verified,
+                mus_status=mus_res.mus_status,
                 bitwidths=bw,
                 stats=agg_stats,
             )
