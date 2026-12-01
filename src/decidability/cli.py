@@ -21,6 +21,7 @@ from decidability.model import (
     bruteforce_solve_wfrk,
     generate_instance,
 )
+from decidability.witness import verify_wfrk
 
 CSV_FIELDS: tuple[str, ...] = (
     "query",
@@ -41,6 +42,7 @@ CSV_FIELDS: tuple[str, ...] = (
     "raw_core_size",
     "mus_size",
     "witness_verified",
+    "witness_ok",
     "mus_minimality_verified",
     "mus_status",
     "bf_status",
@@ -125,6 +127,8 @@ def cmd_solve(args: argparse.Namespace) -> int:
         )
         if res.witness is not None:
             print(f"  witness={res.witness} verified={res.witness_verified}")
+        if res.wfrk_witness is not None:
+            print(f"  wfrk_witness_subsets={len(res.wfrk_witness)} verified={res.witness_verified}")
         if res.counterexample_faults is not None:
             print(f"  counterexample_faults(F*_min)={list(res.counterexample_faults)}")
         if res.status == "UNSAT":
@@ -175,7 +179,10 @@ def generate_markdown_report(
 
     # Witness & MUS verification rates
     sat_rows = [r for r in rows if r["status"] == "SAT"]
-    sat_verified = [r for r in sat_rows if r["witness_verified"] is True]
+    sat_verified = [
+        r for r in sat_rows if r.get("witness_ok", r.get("witness_verified")) is True
+    ]
+    sat_verify_pct = (100.0 * len(sat_verified) / len(sat_rows)) if sat_rows else 100.0
     unsat_rows = [r for r in rows if r["status"] == "UNSAT"]
     mus_checked = [r for r in unsat_rows if r["mus_minimality_verified"] is not None]
     mus_verified = [r for r in unsat_rows if r.get("mus_status") == "MUS-verified"]
@@ -316,7 +323,7 @@ def generate_markdown_report(
             "",
             "## 5. 实验结论与观察",
             "",
-            f"1. **语义等价性实证成立（AC1/命题 1）**：在全部非超时实例上，`SMT-BV`（`QF_BV`）、`SMT-INT`（`QF_LIA`）与 `SMT-QUANT`（`AUFLIA`）的 SAT/UNSAT 判定一致率达到 **{consistency_pct:.1f}%**，且所有 SAT 见证 100% 通过独立纯 Python 校验器核验。",
+            f"1. **语义等价性实证成立（AC1/命题 1）**：在全部非超时实例上，`SMT-BV`（`QF_BV`）、`SMT-INT`（`QF_LIA`）与 `SMT-QUANT`（`AUFLIA`）的 SAT/UNSAT 判定一致率达到 **{consistency_pct:.1f}%**，SAT 独立纯 Python 见证校验通过率为 **{len(sat_verified)}/{len(sat_rows)} ({sat_verify_pct:.1f}%)**。",
             f"2. **性能趋势**：本批样本覆盖 `n ∈ {{{size_text}}}`。`SMT-BV` 中位总耗时为 `{bv_med:.2f} ms`，`SMT-INT` 为 `{int_med:.2f} ms`，`SMT-QUANT` 为 `{q_med:.2f} ms`。上表同时给出各规模的编码、求解和 MUS 耗时，便于区分增长来源。",
             "3. **Deletion-based MUS 诊断有效且可机检**：对所有 `UNSAT-conflict` 实例，三种变体均能通过增量 `check(assumptions)` 在可接受耗时内输出确定性极小不可满足子集（MUS），精确定位触发不可恢复的预算维度与步骤契约冲突，且通过 AC3 极小性验证。",
             "4. **无溢出位宽推导健全（AC6）**：`SMT-BV` 依据草案 §3.3 的 `W_B` 与 `W_dom` 公式动态推导无符号预算位宽与有符号区间位宽，结合显式 `ZeroExt` 与 `ULE`/`bvsle`，在测试范围内未发生任何回绕误判。",
@@ -397,6 +404,27 @@ def cmd_bench(args: argparse.Namespace) -> int:
                                     compute_mus=True,
                                     verify_mus=args.verify_mus,
                                 )
+                                witness_ok: bool | None
+                                if res.status == "SAT":
+                                    if q_type == "WFRk":
+                                        wfrk_faults = (
+                                            tuple(res.wfrk_witness.keys())
+                                            if res.wfrk_witness is not None
+                                            else None
+                                        )
+                                        witness_ok = verify_wfrk(
+                                            inst,
+                                            wfrk_faults,
+                                            res.wfrk_witness,
+                                            k=k_val,
+                                            mode=mode,
+                                            schema_mode=args.schema_mode,
+                                        )
+                                    else:
+                                        witness_ok = res.witness_verified
+                                else:
+                                    witness_ok = None
+
                                 row = {
                                     "query": q_type,
                                     "pbr_type": pbr_t if q_type == "PBR" else "na",
@@ -415,7 +443,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
                                     "total_ms": round(res.total_ms, 3),
                                     "raw_core_size": len(res.raw_core),
                                     "mus_size": len(res.mus),
-                                    "witness_verified": res.witness_verified,
+                                    "witness_verified": witness_ok,
+                                    "witness_ok": witness_ok,
                                     "mus_minimality_verified": res.mus_minimality_verified,
                                     "mus_status": res.mus_status,
                                     "bf_status": bf_status,

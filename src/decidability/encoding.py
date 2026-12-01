@@ -20,6 +20,7 @@ from typing import Any, Literal, Sequence
 import z3
 
 from decidability.model import EFFECT_TO_INT, RecoveryInstance, SchemaSpec, ToolContract
+from decidability.witness import verify_wfrk
 
 VariantType = Literal["BV", "INT", "QUANT"]
 QueryType = Literal["SSR", "PBR", "WFRk"]
@@ -58,6 +59,7 @@ class SolveResult:
     variant: VariantType
     status: Literal["SAT", "UNSAT", "TIMEOUT", "UNKNOWN"]
     witness: dict[str, str] | None = None
+    wfrk_witness: dict[tuple[str, ...], dict[str, str]] | None = None
     counterexample_faults: tuple[str, ...] | None = None
     raw_core: tuple[str, ...] = ()
     mus: tuple[str, ...] = ()
@@ -79,6 +81,9 @@ class SolveResult:
             "variant": self.variant,
             "status": self.status,
             "witness": self.witness,
+            "wfrk_witness": {",".join(k): dict(v) for k, v in self.wfrk_witness.items()}
+            if self.wfrk_witness is not None
+            else None,
             "counterexample_faults": list(self.counterexample_faults)
             if self.counterexample_faults is not None
             else None,
@@ -1373,13 +1378,46 @@ def _solve_wfrk_quant_native(
     stats = _extract_z3_stats(solver)
 
     if res == z3.unsat:
+        # Native AUFLIA proved no counterexample F exists; synthesize concrete Skolem
+        # recovery assignments per maximal fault subset so the SAT witness is independently
+        # checkable by pure-Python verify_wfrk (Theorem 4 / Lemma 1).
+        wfrk_witness: dict[tuple[str, ...], dict[str, str]] = {}
+        witness_complete = True
+        for subset in itertools.combinations(steps, eff_k):
+            rem_ms = max(1, int((deadline - time.perf_counter()) * 1000.0))
+            sub_res = solve_pbr(
+                instance,
+                subset,
+                variant="QUANT",
+                mode=mode,
+                schema_mode=schema_mode,
+                timeout_ms=rem_ms,
+                compute_mus=False,
+                query_label="WFRk",
+            )
+            if sub_res.status != "SAT" or sub_res.witness is None:
+                witness_complete = False
+                break
+            wfrk_witness[tuple(subset)] = dict(sub_res.witness)
+
+        final_witness = wfrk_witness if witness_complete else None
+        verified = verify_wfrk(
+            instance,
+            tuple(final_witness.keys()) if final_witness is not None else None,
+            final_witness,
+            k=k,
+            mode=mode,
+            schema_mode=schema_mode,
+        )
         return SolveResult(
             query="WFRk",
             variant="QUANT",
             status="SAT",
+            wfrk_witness=final_witness,
             encode_ms=encode_ms,
             solve_ms=solve_ms,
             total_ms=(time.perf_counter() - t0) * 1000.0,
+            witness_verified=verified,
             bitwidths=bw,
             stats=stats,
         )
@@ -1483,12 +1521,27 @@ def solve_wfrk(
     if k == 0 or not instance.plan.steps:
         t0 = time.perf_counter()
         ok = instance.plan.is_dag()
+        wfrk_witness: dict[tuple[str, ...], dict[str, str]] | None = {(): {}} if ok else None
+        verified = (
+            verify_wfrk(
+                instance,
+                ((),),
+                wfrk_witness,
+                k=k,
+                mode=mode,
+                schema_mode=schema_mode,
+            )
+            if ok
+            else None
+        )
         return SolveResult(
             query="WFRk",
             variant=variant,
             status="SAT" if ok else "UNSAT",
+            wfrk_witness=wfrk_witness,
             mus=() if ok else ("global:dag_acyclic",),
             mus_status="N/A" if ok else "MUS-verified",
+            witness_verified=verified,
             total_ms=(time.perf_counter() - t0) * 1000.0,
             bitwidths=compute_bitwidths(instance),
         )
@@ -1513,6 +1566,7 @@ def solve_wfrk(
     total_encode = 0.0
     total_solve = 0.0
     agg_stats = {"conflicts": 0, "decisions": 0, "propagations": 0}
+    wfrk_witness: dict[tuple[str, ...], dict[str, str]] = {}
 
     for subset in itertools.combinations(steps, eff_k):
         rem_ms = int((deadline - time.perf_counter()) * 1000.0)
@@ -1607,14 +1661,26 @@ def solve_wfrk(
                 bitwidths=bw,
                 stats=agg_stats,
             )
+        if sub_res.witness is not None:
+            wfrk_witness[tuple(subset)] = dict(sub_res.witness)
 
+    verified = verify_wfrk(
+        instance,
+        tuple(wfrk_witness.keys()),
+        wfrk_witness,
+        k=k,
+        mode=mode,
+        schema_mode=schema_mode,
+    )
     return SolveResult(
         query="WFRk",
         variant=variant,
         status="SAT",
+        wfrk_witness=wfrk_witness,
         encode_ms=total_encode,
         solve_ms=total_solve,
         total_ms=(time.perf_counter() - t0) * 1000.0,
+        witness_verified=verified,
         bitwidths=bw,
         stats=agg_stats,
     )

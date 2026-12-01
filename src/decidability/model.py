@@ -552,6 +552,7 @@ class OracleResult:
 
     status: Literal["SAT", "UNSAT", "TIMEOUT"]
     witness: dict[str, str] | None = None
+    wfrk_witness: dict[tuple[str, ...], dict[str, str]] | None = None
     counterexample_faults: tuple[str, ...] | None = None
     feasible_count: int = 0
     elapsed_ms: float = 0.0
@@ -692,8 +693,13 @@ def bruteforce_solve_wfrk(
     eff_k = min(k, len(instance.plan.steps))
     if eff_k <= 0:
         ok = instance.plan.is_dag()
-        return OracleResult("SAT" if ok else "UNSAT", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        return OracleResult(
+            "SAT" if ok else "UNSAT",
+            wfrk_witness={(): {}} if ok else None,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
 
+    wfrk_plan: dict[tuple[str, ...], dict[str, str]] = {}
     for subset in itertools.combinations(instance.plan.steps, eff_k):
         rem_ms = max(1, int((deadline - time.perf_counter()) * 1000.0))
         if time.perf_counter() > deadline:
@@ -709,7 +715,9 @@ def bruteforce_solve_wfrk(
                 counterexample_faults=subset,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
-    return OracleResult("SAT", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        assert res.witness is not None
+        wfrk_plan[tuple(subset)] = dict(res.witness)
+    return OracleResult("SAT", wfrk_witness=wfrk_plan, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
 
 # ---------------------------------------------------------------------------

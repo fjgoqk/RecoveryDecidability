@@ -1,6 +1,6 @@
 """P8 Recovery Catalog Decidability Analysis (Z3/SMT prototype aligned to Draft v1.2).
 
-Canonical package path: ``src/decidability/{model.py, encoding.py, cli.py}``
+Canonical package path: ``src/decidability/{model.py, encoding.py, witness.py, cli.py}``
 (distribution name ``recovery-decidability``, CLI entry ``p8``).
 """
 
