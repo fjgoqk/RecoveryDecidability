@@ -685,6 +685,8 @@ def bruteforce_solve_wfrk(
     timeout_ms: int = 30_000,
 ) -> OracleResult:
     """Exact exhaustive oracle for WFR-k (Q3), using downward closure (Lemma 1)."""
+    if k < 0:
+        raise ValueError(f"WFR-k requires k >= 0, got {k}")
     t0 = time.perf_counter()
     deadline = t0 + timeout_ms / 1000.0
     eff_k = min(k, len(instance.plan.steps))

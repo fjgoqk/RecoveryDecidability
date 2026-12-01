@@ -25,6 +25,7 @@ from decidability.model import (
 CSV_FIELDS: tuple[str, ...] = (
     "query",
     "pbr_type",
+    "k",
     "variant",
     "n",
     "mode",
@@ -149,10 +150,13 @@ def generate_markdown_report(
     offline_note: str | None = None,
 ) -> str:
     """Generate a structured Markdown performance & consistency report from benchmark rows."""
-    # Cross-variant consistency check over identical instance keys (query, pbr_type, n, mode, schema_mode, regime, seed)
+    # Cross-variant consistency check over identical generated instances.
     groups: dict[tuple[Any, ...], dict[str, str]] = defaultdict(dict)
     for r in rows:
-        key = (r["query"], r["pbr_type"], r["n"], r["mode"], r["schema_mode"], r["regime"], r["seed"])
+        key = (
+            r["query"], r["pbr_type"], r.get("k", 0), r["n"], r["mode"],
+            r["schema_mode"], r["regime"], r["seed"],
+        )
         groups[key][r["variant"]] = r["status"]
 
     compared_groups = 0
@@ -178,11 +182,18 @@ def generate_markdown_report(
     mus_timeout_approx = [r for r in unsat_rows if r.get("mus_status") == "MUS-timeout-approx"]
     mus_failed = [r for r in unsat_rows if r.get("mus_status") == "MUS-failed"]
     timeout_rows = [r for r in rows if r["timeout"]]
+    bf_rows = [r for r in rows if r.get("bf_status") in ("SAT", "UNSAT") and r["status"] in ("SAT", "UNSAT")]
+    bf_agree = [r for r in bf_rows if r["bf_status"] == r["status"]]
 
     # Group summary by (query, pbr_type, n, variant)
     cell_rows: dict[tuple[str, str, int, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
-        q_disp = r["query"] if r["query"] != "PBR" else f"PBR-{r['pbr_type'].capitalize()}"
+        if r["query"] == "PBR":
+            q_disp = f"PBR-{r['pbr_type'].capitalize()}"
+        elif r["query"] == "WFRk":
+            q_disp = f"WFR-k (k={r.get('k', 0)})"
+        else:
+            q_disp = r["query"]
         cell_rows[(q_disp, r["mode"], int(r["n"]), r["variant"])].append(r)
 
     # Compute per-variant aggregate stats
@@ -210,6 +221,8 @@ def generate_markdown_report(
             "",
             f"- **三变体非超时子集交叉一致率**：**{consistent_groups}/{compared_groups} ({consistency_pct:.1f}%)**"
             + ("（0 例分歧）" if not disagreements else f"（发现 {len(disagreements)} 例分歧！）"),
+            f"- **与暴力枚举对照一致率**：**{len(bf_agree)}/{len(bf_rows)}**"
+            + (f" ({100.0 * len(bf_agree) / len(bf_rows):.1f}%)" if bf_rows else " (N/A)"),
             f"- **SAT 独立见证校验通过率**：**{len(sat_verified)}/{len(sat_rows)}**"
             + (f" ({100.0 * len(sat_verified) / len(sat_rows):.1f}%)" if sat_rows else " (N/A)"),
             f"- **UNSAT MUS 统计**：共 {len(unsat_rows)} 条 UNSAT 记录，"
@@ -329,6 +342,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         args.modes, option="--modes", allowed={"A", "B"}
     )
     seeds = _parse_int_list(args.seeds)
+    k_values = _parse_int_list(str(args.k))
+    if not k_values or any(k < 0 for k in k_values):
+        raise ValueError("--k expects one or more comma-separated integers >= 0")
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -342,73 +358,76 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     f"({args.max_pbr_n}); SSR remains in the matrix"
                 )
                 continue
-            for mode in modes:
-                for regime in regimes:
-                    for seed in seeds:
-                        inst, fsteps = generate_instance(
-                            n=n_val,
-                            query=q_type,
-                            regime=regime,  # type: ignore[arg-type]
-                            mode=mode,
-                            schema_mode=args.schema_mode,
-                            pbr_type=pbr_t,
-                            seed=seed,
-                            perm_bits=args.perm_bits,
-                            label_bits=args.label_bits,
-                            k=args.k,
-                        )
-                        # Optional brute-force cross-check on small n <= 20
-                        bf_status = ""
-                        if n_val <= 20 and q_type == "SSR":
-                            bf_status = bruteforce_solve_ssr(inst, fsteps[0]).status
-                        elif n_val <= 20 and q_type == "PBR":
-                            bf_status = bruteforce_solve_pbr(inst, fsteps, timeout_ms=5000).status
-                        elif n_val <= 15 and q_type == "WFRk":
-                            bf_status = bruteforce_solve_wfrk(inst, k=args.k, timeout_ms=5000).status
-
-                        for var in variants:
-                            res = solve(
-                                inst,
+            query_k_values = k_values if q_type == "WFRk" else [k_values[0]]
+            for k_val in query_k_values:
+                for mode in modes:
+                    for regime in regimes:
+                        for seed in seeds:
+                            inst, fsteps = generate_instance(
+                                n=n_val,
                                 query=q_type,
-                                variant=var,
-                                fault_steps=fsteps,
-                                k=args.k,
+                                regime=regime,  # type: ignore[arg-type]
                                 mode=mode,
                                 schema_mode=args.schema_mode,
-                                timeout_ms=args.timeout_ms,
-                                compute_mus=True,
-                                verify_mus=args.verify_mus,
+                                pbr_type=pbr_t,
+                                seed=seed,
+                                perm_bits=args.perm_bits,
+                                label_bits=args.label_bits,
+                                k=k_val,
                             )
-                            row = {
-                                "query": q_type,
-                                "pbr_type": pbr_t if q_type == "PBR" else "na",
-                                "variant": var,
-                                "n": n_val,
-                                "mode": mode,
-                                "schema_mode": args.schema_mode,
-                                "regime": regime,
-                                "seed": seed,
-                                "status": res.status,
-                                "timeout": res.timed_out,
-                                "encode_ms": round(res.encode_ms, 3),
-                                "solve_ms": round(res.solve_ms, 3),
-                                "mus_ms": round(res.mus_ms, 3),
-                                "total_ms": round(res.total_ms, 3),
-                                "raw_core_size": len(res.raw_core),
-                                "mus_size": len(res.mus),
-                                "witness_verified": res.witness_verified,
-                                "mus_minimality_verified": res.mus_minimality_verified,
-                                "mus_status": res.mus_status,
-                                "bf_status": bf_status,
-                                "conflicts": res.stats.get("conflicts", 0),
-                                "decisions": res.stats.get("decisions", 0),
-                                "propagations": res.stats.get("propagations", 0),
-                                "w_budget": res.bitwidths.w_budget if res.bitwidths else 0,
-                                "w_perm": res.bitwidths.w_perm if res.bitwidths else 0,
-                                "w_label": res.bitwidths.w_label if res.bitwidths else 0,
-                                "w_eff": res.bitwidths.w_eff if res.bitwidths else 0,
-                            }
-                            rows.append(row)
+                            # Optional brute-force cross-check on small n <= 20
+                            bf_status = ""
+                            if n_val <= 20 and q_type == "SSR":
+                                bf_status = bruteforce_solve_ssr(inst, fsteps[0]).status
+                            elif n_val <= 20 and q_type == "PBR":
+                                bf_status = bruteforce_solve_pbr(inst, fsteps, timeout_ms=5000).status
+                            elif n_val <= 20 and q_type == "WFRk":
+                                bf_status = bruteforce_solve_wfrk(inst, k=k_val, timeout_ms=5000).status
+
+                            for var in variants:
+                                res = solve(
+                                    inst,
+                                    query=q_type,
+                                    variant=var,
+                                    fault_steps=fsteps,
+                                    k=k_val,
+                                    mode=mode,
+                                    schema_mode=args.schema_mode,
+                                    timeout_ms=args.timeout_ms,
+                                    compute_mus=True,
+                                    verify_mus=args.verify_mus,
+                                )
+                                row = {
+                                    "query": q_type,
+                                    "pbr_type": pbr_t if q_type == "PBR" else "na",
+                                    "k": k_val if q_type == "WFRk" else 0,
+                                    "variant": var,
+                                    "n": n_val,
+                                    "mode": mode,
+                                    "schema_mode": args.schema_mode,
+                                    "regime": regime,
+                                    "seed": seed,
+                                    "status": res.status,
+                                    "timeout": res.timed_out,
+                                    "encode_ms": round(res.encode_ms, 3),
+                                    "solve_ms": round(res.solve_ms, 3),
+                                    "mus_ms": round(res.mus_ms, 3),
+                                    "total_ms": round(res.total_ms, 3),
+                                    "raw_core_size": len(res.raw_core),
+                                    "mus_size": len(res.mus),
+                                    "witness_verified": res.witness_verified,
+                                    "mus_minimality_verified": res.mus_minimality_verified,
+                                    "mus_status": res.mus_status,
+                                    "bf_status": bf_status,
+                                    "conflicts": res.stats.get("conflicts", 0),
+                                    "decisions": res.stats.get("decisions", 0),
+                                    "propagations": res.stats.get("propagations", 0),
+                                    "w_budget": res.bitwidths.w_budget if res.bitwidths else 0,
+                                    "w_perm": res.bitwidths.w_perm if res.bitwidths else 0,
+                                    "w_label": res.bitwidths.w_label if res.bitwidths else 0,
+                                    "w_eff": res.bitwidths.w_eff if res.bitwidths else 0,
+                                }
+                                rows.append(row)
 
     with out_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(CSV_FIELDS))
@@ -485,7 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--schema-mode", choices=["sig", "sub"], default="sub")
     p_bench.add_argument("--pbr-type", choices=["uniform", "coupled"], default="coupled")
-    p_bench.add_argument("--k", type=int, default=2)
+    p_bench.add_argument(
+        "--k",
+        default="2",
+        help="WFR-k order; accepts one integer or a comma-separated list such as 1,2,3,4",
+    )
     p_bench.add_argument("--seeds", default="42", help="Comma-separated deterministic seeds")
     p_bench.add_argument("--perm-bits", type=int, default=4)
     p_bench.add_argument("--label-bits", type=int, default=4)

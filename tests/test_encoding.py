@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import inspect
 import json
+from dataclasses import replace
 
 import pytest
 import z3
@@ -480,6 +481,104 @@ def test_cross_variant_wfrk_consistency_and_two_level_mus(regime: str) -> None:
             assert res.mus_minimality_verified is True
 
 
+def test_wfrk_k0_degenerates_to_dag_for_all_variants() -> None:
+    """WFR-0 has only the empty fault set, hence it is equivalent to DAG(G)."""
+    inst, _ = generate_instance(n=8, query="WFRk", regime="SAT-easy", seed=710, k=1)
+    cyclic = replace(
+        inst,
+        plan=PlanDAG(steps=inst.plan.steps, edges=((inst.plan.steps[0], inst.plan.steps[1]), (inst.plan.steps[1], inst.plan.steps[0]))),
+    )
+    assert bruteforce_solve_wfrk(inst, k=0).status == "SAT"
+    assert bruteforce_solve_wfrk(cyclic, k=0).status == "UNSAT"
+    for var in ALL_VARIANTS:
+        assert solve_wfrk(inst, k=0, variant=var).status == "SAT"
+        assert solve_wfrk(cyclic, k=0, variant=var).status == "UNSAT"
+
+
+def test_wfrk_k1_equals_all_single_step_pbr_checks() -> None:
+    """The k=1 boundary is SAT exactly when every singleton PBR query is SAT."""
+    for regime in ("SAT-easy", "SAT-tight", "UNSAT-conflict"):
+        inst, _ = generate_instance(n=8, query="WFRk", regime=regime, seed=711, k=1)  # type: ignore[arg-type]
+        singleton_statuses = [
+            bruteforce_solve_pbr(inst, (step,)).status for step in inst.plan.steps
+        ]
+        expected = "SAT" if all(status == "SAT" for status in singleton_statuses) else "UNSAT"
+        assert bruteforce_solve_wfrk(inst, k=1).status == expected
+        for var in ALL_VARIANTS:
+            assert solve_wfrk(inst, k=1, variant=var).status == expected
+
+
+def test_wfrk_bounded_encoding_matches_bruteforce_on_24_small_instances() -> None:
+    """Regression matrix: 3 regimes x 4 seeds x 2 fault orders = 24 exact comparisons."""
+    checked = 0
+    for regime in ("SAT-easy", "SAT-tight", "UNSAT-conflict"):
+        for seed in range(4):
+            for k in (1, 2):
+                inst, _ = generate_instance(n=8, query="WFRk", regime=regime, seed=800 + seed, k=k)  # type: ignore[arg-type]
+                oracle = bruteforce_solve_wfrk(inst, k=k, timeout_ms=10_000)
+                encoded = solve_wfrk(
+                    inst,
+                    k=k,
+                    variant="INT",
+                    timeout_ms=10_000,
+                    compute_mus=False,
+                    wfrk_strategy="bounded",
+                )
+                assert oracle.status in ("SAT", "UNSAT")
+                assert encoded.status == oracle.status
+                checked += 1
+    assert checked >= 20
+
+
+@pytest.mark.parametrize(
+    ("regime", "k", "seed"),
+    [
+        ("SAT-easy", 1, 901),
+        ("SAT-tight", 1, 902),
+        ("UNSAT-conflict", 1, 903),
+        ("SAT-easy", 2, 904),
+        ("SAT-tight", 3, 905),
+        ("UNSAT-conflict", 4, 906),
+    ],
+)
+def test_wfrk_native_auf_lia_exists_forall_matches_oracle_and_bounded(
+    regime: str, k: int, seed: int
+) -> None:
+    """Six AUFLIA checks validate the exists-F/forall-assignment counterexample encoding."""
+    inst, _ = generate_instance(n=8, query="WFRk", regime=regime, seed=seed, k=k)  # type: ignore[arg-type]
+    oracle = bruteforce_solve_wfrk(inst, k=k, timeout_ms=10_000)
+    native = solve_wfrk(
+        inst,
+        k=k,
+        variant="QUANT",
+        timeout_ms=10_000,
+        compute_mus=False,
+        wfrk_strategy="native",
+    )
+    bounded = solve_wfrk(
+        inst,
+        k=k,
+        variant="QUANT",
+        timeout_ms=10_000,
+        compute_mus=False,
+        wfrk_strategy="bounded",
+    )
+    assert oracle.status in ("SAT", "UNSAT")
+    assert native.status == bounded.status == oracle.status
+    if native.status == "UNSAT":
+        assert native.counterexample_faults is not None
+        assert bruteforce_solve_pbr(inst, native.counterexample_faults).status == "UNSAT"
+
+
+def test_wfrk_rejects_negative_k() -> None:
+    inst, _ = generate_instance(n=8, query="WFRk", regime="SAT-easy", seed=999, k=1)
+    with pytest.raises(ValueError, match="k >= 0"):
+        bruteforce_solve_wfrk(inst, k=-1)
+    for var in ALL_VARIANTS:
+        with pytest.raises(ValueError, match="k >= 0"):
+            solve_wfrk(inst, k=-1, variant=var)
+
+
 # ---------------------------------------------------------------------------
 # 4. Bit-Width & No-Wraparound Overflow Dedicated Tests (AC6)
 # ---------------------------------------------------------------------------
@@ -796,6 +895,35 @@ def test_bench_timeout_rows_modes_and_n1000_pbr_skip(
     assert "超时总数" in report and "`2/2`" in report
     assert "n=1000" in report and "未运行" in report
     assert "Skipping PBR at n=1000" in capsys.readouterr().out
+
+
+def test_cli_bench_wfrk_accepts_multiple_k_values_and_records_them(tmp_path: pytest.TempPathFactory) -> None:
+    """One bench command can build the requested k=1,2,3,4 WFR matrix."""
+    out_path = tmp_path / "wfrk.csv"
+    report_path = tmp_path / "wfrk.md"
+    rc = cli_main(
+        [
+            "bench",
+            "--n-list", "8",
+            "--queries", "WFRk",
+            "--k", "1,2,3,4",
+            "--variants", "INT",
+            "--regimes", "SAT-easy",
+            "--seeds", "17",
+            "--timeout-ms", "10000",
+            "--out", str(out_path),
+            "--report", str(report_path),
+        ]
+    )
+    assert rc == 0
+    with out_path.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 4
+    assert {int(row["k"]) for row in rows} == {1, 2, 3, 4}
+    assert all(row["query"] == "WFRk" and row["bf_status"] == row["status"] for row in rows)
+    report = report_path.read_text(encoding="utf-8")
+    assert "与暴力枚举对照一致率" in report
+    assert "4/4" in report
 
 
 # ---------------------------------------------------------------------------

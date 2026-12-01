@@ -1464,7 +1464,35 @@ def solve_wfrk(
     verify_mus: bool = False,
     wfrk_strategy: Literal["auto", "bounded", "native"] = "auto",
 ) -> SolveResult:
-    """Solve Worst-Case k-Fault Recoverability (WFR-k, Q3)."""
+    """Solve Worst-Case k-Fault Recoverability (WFR-k, Q3).
+
+    ``k == 0`` is the useful boundary extension of Draft v1.2 Q3: the only
+    fault set is empty, so recoverability is exactly plan acyclicity.  For
+    ``k > |V|`` the effective order is ``|V|``.  Negative orders are invalid.
+
+    The native AUFLIA path searches for the negation of WFR-k,
+    ``exists F, |F| = k: forall theta: not Psi(F, theta)``, and therefore
+    reverses the SAT/UNSAT result returned by Z3.
+    """
+    if k < 0:
+        raise ValueError(f"WFR-k requires k >= 0, got {k}")
+
+    # Handle the empty-fault boundary before dispatch.  Previously the native
+    # QUANT path silently promoted k=0 to k=1, disagreeing with BV/INT and the
+    # brute-force oracle.
+    if k == 0 or not instance.plan.steps:
+        t0 = time.perf_counter()
+        ok = instance.plan.is_dag()
+        return SolveResult(
+            query="WFRk",
+            variant=variant,
+            status="SAT" if ok else "UNSAT",
+            mus=() if ok else ("global:dag_acyclic",),
+            mus_status="N/A" if ok else "MUS-verified",
+            total_ms=(time.perf_counter() - t0) * 1000.0,
+            bitwidths=compute_bitwidths(instance),
+        )
+
     use_native = variant == "QUANT" and wfrk_strategy in ("auto", "native")
     if use_native:
         return _solve_wfrk_quant_native(
@@ -1482,18 +1510,6 @@ def solve_wfrk(
     bw = compute_bitwidths(instance)
     steps = instance.plan.steps
     eff_k = min(k, len(steps))
-    if eff_k <= 0:
-        ok = instance.plan.is_dag()
-        return SolveResult(
-            query="WFRk",
-            variant=variant,
-            status="SAT" if ok else "UNSAT",
-            mus=() if ok else ("global:dag_acyclic",),
-            mus_status="N/A" if ok else "MUS-verified",
-            total_ms=(time.perf_counter() - t0) * 1000.0,
-            bitwidths=bw,
-        )
-
     total_encode = 0.0
     total_solve = 0.0
     agg_stats = {"conflicts": 0, "decisions": 0, "propagations": 0}
